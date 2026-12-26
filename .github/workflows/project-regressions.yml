@@ -37,8 +37,9 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Fixed-response tests and native filesystem regressions
         run: cargo test --locked --workspace
-      - name: Both CLI aliases
+      - name: Default binary and both CLI aliases
         run: |
+          cargo run --locked -p dependency-check-updates -- --help
           cargo run --locked -p dependency-check-updates --bin dcu -- --help
           cargo run --locked -p dependency-check-updates --bin dependency-check-updates -- --help
       - uses: oven-sh/setup-bun@v2
@@ -49,7 +50,7 @@ jobs:
         run: |
           bun install --frozen-lockfile --ignore-scripts
           bun run --cwd bridge/node test
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
       - name: Build and install Python wheel, exercise both aliases

@@ -14,7 +14,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/dev-five-git/dependency-check-updates"
-homepage = "https://github.com/dev-five-git/dependency-check-updates"
 documentation = "https://github.com/dev-five-git/dependency-check-updates"
 readme = "README.md"
 keywords = ["dependency", "update", "cargo", "npm", "ncu"]
@@ -39,7 +38,7 @@ thiserror = "2.0"
 miette = "7.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-tokio = { version = "1.53", features = ["rt", "macros"] }
+tokio = { version = "1.55", features = ["rt", "macros"] }
 reqwest = { version = "0.13", default-features = false, features = [
   "rustls-no-provider",
   "http2",
@@ -60,8 +59,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 toml_edit = "0.25"
 indicatif = "0.18"
 
-napi = { version = "3.12", features = ["tokio_rt"] }
-napi-derive = "3.6"
+napi = { version = "3.18", features = ["tokio_rt"] }
+napi-derive = "3.9"
 futures-util = "0.3"
 tempfile = "3.27"
 wiremock = "0.6"

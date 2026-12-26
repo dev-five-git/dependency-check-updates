@@ -1,5 +1,5 @@
 //! Bounded static Gradle/tool parsing. No Gradle code is executed.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -232,10 +232,10 @@ impl Document {
 pub(crate) struct ProjectHandler(pub Document);
 impl ManifestHandler for ProjectHandler {
     fn parse(&self, text: &str, path: &Path) -> Result<ParsedManifest, DcuError> {
-        let document = if self.0.text == text && self.0.path == path {
-            self.0.clone()
+        let dependencies = if self.0.text == text && self.0.path == path {
+            self.0.dependencies()
         } else {
-            parse(text, path)?
+            parse(text, path)?.dependencies()
         };
         Ok(ParsedManifest {
             manifest_ref: ManifestRef {
@@ -243,7 +243,7 @@ impl ManifestHandler for ProjectHandler {
                 kind: ManifestKind::from_path(path)
                     .ok_or_else(|| error("manifest", "unknown file"))?,
             },
-            dependencies: document.dependencies(),
+            dependencies,
         })
     }
     fn apply_updates(&self, text: &str, updates: &[PlannedUpdate]) -> Result<String, DcuError> {
@@ -809,13 +809,13 @@ fn build_root(path: &Path, root: &Path) -> PathBuf {
         .to_owned()
 }
 
-fn read_document(path: &Path, selected: &[PathBuf]) -> Result<Document, DcuError> {
+fn read_document(path: &Path, selected: &BTreeSet<PathBuf>) -> Result<Document, DcuError> {
     let text = std::fs::read_to_string(path).map_err(|source| DcuError::Io {
         path: path.to_owned(),
         source,
     })?;
     let mut doc = parse(&text, path)?;
-    if !selected.iter().any(|p| p == path) {
+    if !selected.contains(path) {
         for entry in &mut doc.entries {
             entry.requested = false;
         }
@@ -914,7 +914,7 @@ pub(crate) fn load_with_discovery(
     reuse_deep: bool,
 ) -> Result<HashMap<PathBuf, Document>, DcuError> {
     let mut documents = HashMap::new();
-    let mut paths: Vec<_> = manifests
+    let mut paths: BTreeSet<_> = manifests
         .iter()
         .filter(|m| {
             matches!(
@@ -973,25 +973,25 @@ pub(crate) fn load_with_discovery(
             // Catalogs are parsed only when selected, in the same build, or
             // explicitly inherited by selected consumers. Other builds' bad
             // catalogs cannot interrupt a targeted query.
-            let same_build = roots.contains(&build_root(path, root));
-            let ancestor_probe = scopes.iter().any(|p| p == path);
-            if ((gradle_kind(path)
+            let ancestor_probe = scopes.binary_search(path).is_ok();
+            if (gradle_kind(path)
                 && (ManifestKind::from_path(path) != Some(ManifestKind::GradleCatalog)
-                    || same_build
-                    || ancestor_probe))
+                    || ancestor_probe
+                    || roots.binary_search(&build_root(path, root)).is_ok()))
                 || (ManifestKind::from_path(path) == Some(ManifestKind::ToolVersions)
-                    && ancestor_probe))
-                && !paths.contains(path)
+                    && ancestor_probe)
             {
-                paths.push(path.clone());
+                paths.insert(path.clone());
             }
         }
     }
-    paths.sort();
-    paths.dedup();
     for path in paths {
         let doc = read_document(&path, &selected)?;
         documents.insert(path, doc);
+    }
+    // Standalone tool pins and packageManager have no Gradle references to resolve.
+    if roots.is_empty() {
+        return Ok(documents);
     }
     let mut shared_roots = Vec::new();
     for path in &selected {
@@ -1486,6 +1486,14 @@ unknown = { unsupported = "1.0" }
         )
         .unwrap();
         assert!(doc.entries[0].reason.is_some());
+    }
+
+    #[test]
+    fn handler_reparses_a_different_tool_pin() {
+        let path = Path::new(".nvmrc");
+        let handler = ProjectHandler(parse("20\n", path).unwrap());
+        let reparsed = handler.parse("22\n", path).unwrap();
+        assert_eq!(reparsed.dependencies[0].current_req, "22");
     }
 
     #[test]

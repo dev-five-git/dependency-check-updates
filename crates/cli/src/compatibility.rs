@@ -4,7 +4,7 @@ use crate::project::Document;
 use dependency_check_updates_core::{
     DependencySection, DependencySpec, PlannedUpdate, pad_to_three_segments,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub(crate) type Plans = HashMap<PathBuf, Vec<PlannedUpdate>>;
@@ -32,7 +32,7 @@ fn ver(v: &str) -> Option<semver::Version> {
     semver::Version::parse(&pad_to_three_segments(v.trim_start_matches('v'))).ok()
 }
 
-pub(crate) fn scope(path: &Path, documents: &HashMap<PathBuf, Document>) -> PathBuf {
+fn scope(path: &Path, documents: &HashMap<PathBuf, Document>) -> PathBuf {
     for parent in path.ancestors().skip(1) {
         if documents.contains_key(&parent.join("gradle/wrapper/gradle-wrapper.properties"))
             || documents.contains_key(&parent.join("settings.gradle"))
@@ -42,6 +42,21 @@ pub(crate) fn scope(path: &Path, documents: &HashMap<PathBuf, Document>) -> Path
         }
     }
     path.parent().unwrap_or(path).to_owned()
+}
+
+/// Group each document once, preserving the sorted build order for both
+/// compatibility suggestions and validation.
+pub(crate) fn build_scopes(
+    documents: &HashMap<PathBuf, Document>,
+) -> BTreeMap<PathBuf, Vec<&Document>> {
+    let mut scopes = BTreeMap::new();
+    for document in documents.values() {
+        scopes
+            .entry(scope(&document.path, documents))
+            .or_insert_with(Vec::new)
+            .push(document);
+    }
+    scopes
 }
 
 fn proposed<'a>(plans: &'a Plans, path: &Path, dep: &'a DependencySpec) -> &'a str {
@@ -64,14 +79,7 @@ pub(crate) fn guard(
     rules: &Rules,
 ) -> HashMap<PathBuf, String> {
     let mut statuses = HashMap::new();
-    let mut scopes: Vec<_> = documents.keys().map(|p| scope(p, documents)).collect();
-    scopes.sort();
-    scopes.dedup();
-    for root in scopes {
-        let members: Vec<_> = documents
-            .values()
-            .filter(|d| scope(&d.path, documents) == root)
-            .collect();
+    for (root, members) in build_scopes(documents) {
         let mut values = Vec::new();
         for d in &members {
             for issue in &d.context_issues {
@@ -88,17 +96,6 @@ pub(crate) fn guard(
             for (source, dep) in &d.resolved_uses {
                 if related(&dep.name) {
                     values.push((dep.name.as_str(), proposed(plans, source, dep)));
-                }
-            }
-        }
-        // Tool pins declared at an ancestor project root apply to nested builds.
-        for d in documents.values().filter(|d| {
-            root.starts_with(d.path.parent().unwrap_or(&d.path))
-                && !members.iter().any(|m| m.path == d.path)
-        }) {
-            for e in &d.entries {
-                if e.dep.name == "jdk" {
-                    values.push(("jdk", proposed(plans, &d.path, &e.dep)));
                 }
             }
         }
@@ -123,6 +120,17 @@ pub(crate) fn guard(
         });
         if !coupled {
             continue;
+        }
+        // An inherited JDK affects an existing build but cannot create one.
+        for d in documents.values().filter(|d| {
+            root.starts_with(d.path.parent().unwrap_or(&d.path))
+                && !members.iter().any(|m| m.path == d.path)
+        }) {
+            for e in &d.entries {
+                if e.dep.name == "jdk" {
+                    values.push(("jdk", proposed(plans, &d.path, &e.dep)));
+                }
+            }
         }
         let mut status = check_with_rules(&values, rules);
         if strict && coupled && status.starts_with("unverified:") {
@@ -338,6 +346,43 @@ pub(crate) fn check_with_rules(values: &[(&str, &str)], rules: &Rules) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_scopes_keep_nested_builds_and_standalone_tools_separate() {
+        let documents = [
+            "tools/.tool-versions",
+            "app/settings.gradle.kts",
+            "app/sub/settings.gradle",
+            "app/sub/lib/build.gradle",
+            "app/lib/build.gradle.kts",
+        ]
+        .map(|name| {
+            let path = PathBuf::from(name);
+            let document = crate::project::parse("", &path).unwrap();
+            (path, document)
+        })
+        .into_iter()
+        .collect();
+        let scopes = build_scopes(&documents);
+        let groups: Vec<_> = scopes
+            .iter()
+            .map(|(path, members)| (path.as_path(), members.len()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (Path::new("app"), 2),
+                (Path::new("app/sub"), 2),
+                (Path::new("tools"), 1)
+            ]
+        );
+        assert!(
+            scopes[Path::new("app/sub")]
+                .iter()
+                .any(|doc| doc.path.ends_with("lib/build.gradle"))
+        );
+    }
+
     #[test]
     fn sdk_33_is_the_last_level_without_an_extra_agp_minimum() {
         let base = [
