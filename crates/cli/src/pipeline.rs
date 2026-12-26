@@ -87,18 +87,12 @@ fn selected_version<'a>(
     dep: &DependencySpec,
     result: &'a Result<ResolvedVersion, DcuError>,
 ) -> Option<&'a str> {
-    match result {
-        Ok(r) => {
-            if r.selected.is_none() {
-                debug!(package = %dep.name, "no version selected by registry");
-            }
-            r.selected.as_deref()
-        }
-        Err(e) => {
-            warn!("{e}");
-            None
-        }
+    let resolved = result.as_ref().inspect_err(|e| warn!("{e}")).ok()?;
+    let selected = resolved.selected.as_deref();
+    if selected.is_none() {
+        debug!(package = %dep.name, "no version selected by registry");
     }
+    selected
 }
 
 /// Python shares dependency sections with Cargo and npm but uses PEP 440.
@@ -565,6 +559,7 @@ mod tests {
             }),
         )];
         assert!(compute_updates(&deps, &resolved).is_empty());
+        assert!(compute_python_updates(&deps, &resolved).is_empty());
     }
 
     #[test]
@@ -578,6 +573,20 @@ mod tests {
             }),
         )];
         assert!(compute_updates(&deps, &resolved).is_empty());
+    }
+
+    #[test]
+    fn latest_is_not_a_fallback_for_a_missing_target_match() {
+        let deps = [dep("pkg", "==1.0")];
+        let resolved = [(
+            0,
+            Ok(ResolvedVersion {
+                latest: Some("2.0".into()),
+                selected: None,
+            }),
+        )];
+        assert!(compute_updates(&deps, &resolved).is_empty());
+        assert!(compute_python_updates(&deps, &resolved).is_empty());
     }
 
     #[test]
