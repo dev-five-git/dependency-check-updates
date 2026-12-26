@@ -25,7 +25,7 @@ pub use http::{
 pub use manifest::{ManifestHandler, ParsedManifest, Scanner};
 pub use metadata::MetadataCache;
 pub use patch::{Patch, apply_byte_patches};
-pub use toml_decor::replace_string_preserving_decor;
+pub use toml_decor::{replace_string_preserving_decor, restore_toml_line_endings};
 pub use types::{
     BumpType, DependencySection, DependencySpec, ManifestKind, ManifestRef, PlannedUpdate,
     ResolvedVersion, TargetLevel,

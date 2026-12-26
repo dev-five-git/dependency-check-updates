@@ -55,7 +55,7 @@ base64 = "0.23"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization"] }
 
 [target.'cfg(unix)'.dependencies]
-xattr = "1.6.1"
+xattr = "1.7.0"
 
 [dev-dependencies]
 rstest.workspace = true

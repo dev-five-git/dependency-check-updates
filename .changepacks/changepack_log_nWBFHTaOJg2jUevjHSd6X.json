@@ -1,0 +1,12 @@
+{
+  "changes": {
+    "bridge/node/package.json": "Minor",
+    "bridge/python/pyproject.toml": "Minor",
+    "crates/cli/Cargo.toml": "Minor",
+    "crates/core/Cargo.toml": "Minor",
+    "crates/python/Cargo.toml": "Minor",
+    "crates/rust/Cargo.toml": "Minor"
+  },
+  "note": "Check platform-specific Cargo dependencies and Python build requirements. Preserve TOML line endings during updates.",
+  "date": "2026-12-26T14:41:31.345297300Z"
+}

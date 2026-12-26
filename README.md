@@ -88,6 +88,20 @@ All four accept the same flags described in [Usage](#usage).
 | GitHub Actions | `.github/workflows/*.yml`, `action.yml` | [GitHub Tags API](https://docs.github.com/rest/repos/repos#list-repository-tags) | *(built-in)* |
 | Containers | `Dockerfile`, `compose.yaml` | [OCI Distribution](https://distribution.github.io/distribution/spec/api/) (Docker Hub, ghcr.io, quay.io, …) | *(built-in)* |
 
+### Cargo target dependencies
+
+DCU checks `dependencies`, `dev-dependencies` and `build-dependencies` under every Cargo target, including `[target.'cfg(windows)'.dependencies]` on Linux. For renamed crates, use the registry package name in filters. Updates keep aliases, features and target conditions intact.
+
+Git, inherited workspace entries and alternate registries are skipped. Local paths with a version follow the local crate. If a planned change matches multiple sources for the same package, section and requirement, DCU stops before writing.
+
+### Python build requirements
+
+DCU checks versioned entries in `[build-system].requires` in `pyproject.toml` against PyPI and lists them under `build-dependencies`. Run `dcu -d maturin --format json-report` to inspect the declared range and the latest release across nested projects.
+
+For Python build, project, optional and dependency-group requirements, `-u` updates single `>=`, `~=` and `==` constraints while retaining extras and environment markers. Exact pins use the full release selected by PyPI. For example, if `2.1.3` is selected, `backend==1.2` becomes `backend==2.1.3` and `backend~=1.2` becomes `backend~=2.1`.
+
+DCU reports `>`, `<`, `<=`, `!=` and compound constraints such as `maturin>=1.17.1,<2.0` without rewriting them. Build requirements with bare names, wildcard pins and direct URLs are skipped, as is `build-backend`. Poetry dependency tables also support bare version pins and the `^` and `~` operators.
+
 ### Android and Gradle
 
 The same default lookup, `-d`, `-u`, `--manifest`, targets, positional filters, `--reject`, table and JSON output apply to these files. For a Tauri monorepo, `bunx @dependency-check-updates/cli -d` also finds scripts under `apps/app/src-tauri/gen/android/`, including `buildSrc/build.gradle.kts`. Repeated declarations are all patched; version references patch their original source, keeping the references intact.

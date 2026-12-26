@@ -1,5 +1,6 @@
 //! Cargo.toml parsing and format-preserving dependency updates via `toml_edit`.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use dependency_check_updates_core::{DependencySection, DependencySpec, PlannedUpdate};
@@ -57,11 +58,7 @@ impl CargoTomlManifest {
     fn collect_dependencies(doc: &DocumentMut, manifest_dir: Option<&Path>) -> Vec<DependencySpec> {
         let mut deps = Vec::new();
 
-        for &(section, key) in CARGO_SECTIONS {
-            if let Some(table) = doc.get(key).and_then(Item::as_table) {
-                Self::collect_from_table(table, section, manifest_dir, &mut deps);
-            }
-        }
+        Self::collect_sections(doc.as_table(), manifest_dir, &mut deps);
 
         // Also check [workspace.dependencies]
         if let Some(ws) = doc.get("workspace").and_then(Item::as_table)
@@ -75,7 +72,27 @@ impl CargoTomlManifest {
             );
         }
 
+        // Scan every target, independently of the OS running dcu.
+        if let Some(targets) = doc.get("target").and_then(Item::as_table) {
+            for (_, target) in targets {
+                if let Some(table) = target.as_table() {
+                    Self::collect_sections(table, manifest_dir, &mut deps);
+                }
+            }
+        }
         deps
+    }
+
+    fn collect_sections(
+        scope: &Table,
+        manifest_dir: Option<&Path>,
+        deps: &mut Vec<DependencySpec>,
+    ) {
+        for &(section, key) in CARGO_SECTIONS {
+            if let Some(table) = scope.get(key).and_then(Item::as_table) {
+                Self::collect_from_table(table, section, manifest_dir, deps);
+            }
+        }
     }
 
     fn collect_from_table(
@@ -85,6 +102,7 @@ impl CargoTomlManifest {
         deps: &mut Vec<DependencySpec>,
     ) {
         for (name, item) in table {
+            let name = package_name(name, item);
             match classify_dependency(item, manifest_dir) {
                 Some(DepKind::Registry(version)) => {
                     // Skip wildcard-only requirements like `*` which already
@@ -122,41 +140,79 @@ impl CargoTomlManifest {
     ///
     /// Returns an error if a dependency cannot be found in the document.
     pub fn apply_updates(&mut self, updates: &[PlannedUpdate]) -> Result<String, CargoTomlError> {
+        // A crate can have distinct requirements under different cfgs. Match
+        // the original requirement as well as the section and registry name.
+        // Visit each declaration once so 1 -> 2 and 2 -> 3 cannot cascade.
+        let mut planned: HashMap<_, Vec<Pending<'_>>> = HashMap::new();
         for update in updates {
-            let section_key = match update.section {
-                DependencySection::Dependencies => "dependencies",
-                DependencySection::DevDependencies => "dev-dependencies",
-                DependencySection::BuildDependencies => "build-dependencies",
-                DependencySection::WorkspaceDependencies => {
-                    // Handle workspace.dependencies separately
-                    if let Some(ws) = self.doc.get_mut("workspace").and_then(Item::as_table_mut)
-                        && let Some(ws_deps) =
-                            ws.get_mut("dependencies").and_then(Item::as_table_mut)
-                    {
-                        Self::update_dep_in_table(ws_deps, &update.name, &update.to)?;
+            if update.section == DependencySection::WorkspaceDependencies
+                || CARGO_SECTIONS
+                    .iter()
+                    .any(|(section, _)| *section == update.section)
+            {
+                let entries = planned.entry(update.name.as_str()).or_default();
+                if let Some(other) = entries
+                    .iter()
+                    .find(|p| p.update.section == update.section && p.update.from == update.from)
+                {
+                    if other.update.to != update.to {
+                        return Err(CargoTomlError::AmbiguousDependency(update.name.clone()));
                     }
-                    continue;
+                } else {
+                    entries.push(Pending {
+                        update,
+                        source: None,
+                    });
                 }
-                _ => continue, // Other sections not applicable to Cargo.toml
-            };
-
-            if let Some(table) = self.doc.get_mut(section_key).and_then(Item::as_table_mut) {
-                Self::update_dep_in_table(table, &update.name, &update.to)?;
             }
         }
 
+        let mut apply = |scope: &mut Table, section, key: &str| -> Result<(), CargoTomlError> {
+            let Some(table) = scope.get_mut(key).and_then(Item::as_table_mut) else {
+                return Ok(());
+            };
+            for (name, item) in table.iter_mut() {
+                let Some(entries) = planned.get_mut(package_name(name.get(), item)) else {
+                    continue;
+                };
+                if excluded_source(item) {
+                    continue;
+                }
+                let version = requirement(item);
+                if let Some(pending) = entries.iter_mut().find(|p| {
+                    p.update.section == section && version.is_none_or(|v| v == p.update.from)
+                }) {
+                    pending.record_source(item)?;
+                    Self::update_item(item, &pending.update.to);
+                }
+            }
+            Ok(())
+        };
+        if let Some(ws) = self.doc.get_mut("workspace").and_then(Item::as_table_mut) {
+            apply(ws, DependencySection::WorkspaceDependencies, "dependencies")?;
+        }
+        let mut apply_sections = |scope: &mut Table| {
+            CARGO_SECTIONS
+                .iter()
+                .try_for_each(|&(section, key)| apply(scope, section, key))
+        };
+        apply_sections(self.doc.as_table_mut())?;
+        if let Some(targets) = self.doc.get_mut("target").and_then(Item::as_table_mut) {
+            for (_, target) in targets.iter_mut() {
+                if let Some(scope) = target.as_table_mut() {
+                    apply_sections(scope)?;
+                }
+            }
+        }
+        if let Some(missing) = planned.into_values().flatten().find(|p| p.source.is_none()) {
+            return Err(CargoTomlError::DependencyNotFound(
+                missing.update.name.clone(),
+            ));
+        }
         Ok(self.doc.to_string())
     }
 
-    fn update_dep_in_table(
-        table: &mut Table,
-        name: &str,
-        new_version: &str,
-    ) -> Result<(), CargoTomlError> {
-        let Some(item) = table.get_mut(name) else {
-            return Err(CargoTomlError::DependencyNotFound(name.to_owned()));
-        };
-
+    fn update_item(item: &mut Item, new_version: &str) {
         match item {
             Item::Value(Value::String(s)) => {
                 dependency_check_updates_core::replace_string_preserving_decor(
@@ -192,9 +248,11 @@ impl CargoTomlManifest {
             }
             _ => {}
         }
-
-        Ok(())
     }
+}
+
+fn package_name<'a>(key: &'a str, item: &'a Item) -> &'a str {
+    item.get("package").and_then(Item::as_str).unwrap_or(key)
 }
 
 /// How a single dependency entry should be resolved.
@@ -210,32 +268,49 @@ enum DepKind {
     },
 }
 
-/// The relevant fields of a table-form dependency, normalised across the
-/// inline (`{ ... }`) and full-table (`[deps.x]`) representations.
-struct DepFields<'a> {
-    workspace: bool,
-    git: bool,
-    path: Option<&'a str>,
-    version: Option<&'a str>,
+fn requirement(item: &Item) -> Option<&str> {
+    item.as_str()
+        .or_else(|| item.get("version").and_then(Item::as_str))
 }
 
-impl<'a> DepFields<'a> {
-    fn from_item(item: &'a Item) -> Option<Self> {
-        match item {
-            Item::Value(Value::InlineTable(t)) => Some(Self {
-                workspace: t.get("workspace").and_then(Value::as_bool).unwrap_or(false),
-                git: t.get("git").is_some(),
-                path: t.get("path").and_then(Value::as_str),
-                version: t.get("version").and_then(Value::as_str),
-            }),
-            Item::Table(t) => Some(Self {
-                workspace: t.get("workspace").and_then(Item::as_bool).unwrap_or(false),
-                git: t.get("git").is_some(),
-                path: t.get("path").and_then(Item::as_str),
-                version: t.get("version").and_then(Item::as_str),
-            }),
-            _ => None,
+// Keep discovery and patching in sync. A skipped entry may have the same
+// package name and version as a supported declaration on a different target.
+fn excluded_source(item: &Item) -> bool {
+    item.get("git").is_some()
+        || item.get("workspace").and_then(Item::as_bool) == Some(true)
+        || item
+            .get("registry")
+            .is_some_and(|v| v.as_str() != Some("crates-io"))
+        || item.get("registry-index").is_some()
+        || (item.get("path").is_some() && requirement(item).is_none())
+}
+
+#[derive(PartialEq)]
+enum Source {
+    Registry,
+    Local(String),
+}
+
+struct Pending<'a> {
+    update: &'a PlannedUpdate,
+    source: Option<Source>,
+}
+
+impl Pending<'_> {
+    // PlannedUpdate has no source field. Never apply the same plan across
+    // registry and local path dependencies or across two different paths.
+    fn record_source(&mut self, item: &Item) -> Result<(), CargoTomlError> {
+        let source = item
+            .get("path")
+            .and_then(Item::as_str)
+            .map_or(Source::Registry, |path| Source::Local(path.to_owned()));
+        if self.source.as_ref().is_some_and(|seen| *seen != source) {
+            return Err(CargoTomlError::AmbiguousDependency(
+                self.update.name.clone(),
+            ));
         }
+        self.source = Some(source);
+        Ok(())
     }
 }
 
@@ -253,20 +328,11 @@ impl<'a> DepFields<'a> {
 /// version cannot be determined (no `version` key, no `manifest_dir`, or the
 /// crate on disk is unreadable) the entry is skipped entirely.
 fn classify_dependency(item: &Item, manifest_dir: Option<&Path>) -> Option<DepKind> {
-    if let Item::Value(Value::String(s)) = item {
-        return Some(DepKind::Registry(s.value().to_owned()));
-    }
-
-    let fields = DepFields::from_item(item)?;
-    if fields.workspace {
+    if excluded_source(item) {
         return None;
     }
-    if fields.git {
-        return None;
-    }
-
-    if let Some(path) = fields.path {
-        let version = fields.version?;
+    let version = requirement(item)?;
+    if let Some(path) = item.get("path").and_then(Item::as_str) {
         let dir = manifest_dir?;
         let local_version = resolve_path_dep_version(dir, path)?;
         return Some(DepKind::Path {
@@ -275,7 +341,7 @@ fn classify_dependency(item: &Item, manifest_dir: Option<&Path>) -> Option<DepKi
         });
     }
 
-    Some(DepKind::Registry(fields.version?.to_owned()))
+    Some(DepKind::Registry(version.to_owned()))
 }
 
 /// A `[package].version` value: either a literal string or inherited from the
@@ -361,6 +427,8 @@ pub enum CargoTomlError {
     ParseFailed(String),
     #[error("dependency not found: {0}")]
     DependencyNotFound(String),
+    #[error("conflicting Cargo dependency sources or updates for {0}")]
+    AmbiguousDependency(String),
 }
 
 #[cfg(test)]
@@ -670,7 +738,7 @@ serde = { version = "1.0", features = ["derive"] }
     )]
     #[case::unhandled_value_type(
         // Array-valued entry hits the catch-all `_ => {}` arm in
-        // `update_dep_in_table` — apply succeeds silently, value unchanged.
+        // `update_item` — apply succeeds silently, value unchanged.
         r#"
 [dependencies]
 weird-dep = [1, 2, 3]

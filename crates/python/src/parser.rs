@@ -1,6 +1,7 @@
 //! pyproject.toml parsing and format-preserving dependency updates via `toml_edit`.
 //!
 //! Supports:
+//! - `[build-system] requires` (PEP 518)
 //! - `[project] dependencies` (PEP 621)
 //! - `[tool.poetry.dependencies]` (Poetry)
 //! - `[dependency-groups]` (PEP 735)
@@ -77,6 +78,14 @@ impl PyProjectManifest {
             collect_pep508_array_table(groups, DependencySection::DevDependencies, &mut deps);
         }
 
+        if let Some(requires) = doc
+            .get("build-system")
+            .and_then(|build| build.get("requires"))
+            .and_then(Item::as_array)
+        {
+            collect_pep508_array(requires, DependencySection::BuildDependencies, &mut deps);
+        }
+
         deps
     }
 
@@ -93,9 +102,24 @@ impl PyProjectManifest {
     }
 
     fn apply_single_update(&mut self, update: &PlannedUpdate) {
+        // A build dependency can also be installed at runtime with a different pin.
+        if update.section == DependencySection::BuildDependencies {
+            if let Some(requires) = self
+                .doc
+                .get_mut("build-system")
+                .and_then(|build| build.get_mut("requires"))
+                .and_then(Item::as_array_mut)
+            {
+                apply_to_pep508_array(requires, update);
+            }
+            return;
+        }
+
         // Try PEP 621 project.dependencies (and optional-dependencies)
         if let Some(project) = self.doc.get_mut("project").and_then(Item::as_table_mut) {
-            if let Some(dep_array) = project.get_mut("dependencies").and_then(Item::as_array_mut)
+            if update.section == DependencySection::ProjectDependencies
+                && let Some(dep_array) =
+                    project.get_mut("dependencies").and_then(Item::as_array_mut)
                 && apply_to_pep508_array(dep_array, update)
             {
                 return;
@@ -104,9 +128,10 @@ impl PyProjectManifest {
             // extra group; the matrix in 0027-analyze.md flagged this as a
             // silent drop. Each value is a PEP 508 array, identical shape to
             // the main `dependencies` array above.
-            if let Some(opt) = project
-                .get_mut("optional-dependencies")
-                .and_then(Item::as_table_mut)
+            if update.section == DependencySection::OptionalDependencies
+                && let Some(opt) = project
+                    .get_mut("optional-dependencies")
+                    .and_then(Item::as_table_mut)
             {
                 for (_group, items) in opt.iter_mut() {
                     if let Some(arr) = items.as_array_mut()
@@ -119,10 +144,11 @@ impl PyProjectManifest {
         }
 
         // PEP 735: [dependency-groups] — modern standard for dev dep groups.
-        if let Some(groups) = self
-            .doc
-            .get_mut("dependency-groups")
-            .and_then(Item::as_table_mut)
+        if update.section == DependencySection::DevDependencies
+            && let Some(groups) = self
+                .doc
+                .get_mut("dependency-groups")
+                .and_then(Item::as_table_mut)
         {
             for (_group, items) in groups.iter_mut() {
                 if let Some(arr) = items.as_array_mut()
@@ -143,14 +169,16 @@ impl PyProjectManifest {
         if let Some(tool) = self.doc.get_mut("tool").and_then(Item::as_table_mut)
             && let Some(poetry) = tool.get_mut("poetry").and_then(Item::as_table_mut)
         {
-            if let Some(deps) = poetry.get_mut("dependencies").and_then(Item::as_table_mut)
+            if update.section == DependencySection::Dependencies
+                && let Some(deps) = poetry.get_mut("dependencies").and_then(Item::as_table_mut)
                 && apply_to_poetry_table(deps, &update.name, &update.to)
             {
                 return;
             }
-            if let Some(deps) = poetry
-                .get_mut("dev-dependencies")
-                .and_then(Item::as_table_mut)
+            if update.section == DependencySection::DevDependencies
+                && let Some(deps) = poetry
+                    .get_mut("dev-dependencies")
+                    .and_then(Item::as_table_mut)
             {
                 apply_to_poetry_table(deps, &update.name, &update.to);
             }
@@ -169,9 +197,7 @@ impl PyProjectManifest {
 /// Mirrors the patch-side [`apply_to_pep508_array`] so the parse and patch
 /// sides share the same shape: both walk the array, both skip non-string
 /// elements, both delegate the per-element work to a single helper. The
-/// three PEP 508 array sites in [`PyProjectManifest::collect_dependencies`]
-/// (PEP 621 `[project].dependencies`, PEP 621 `[project.optional-dependencies]`
-/// groups, PEP 735 `[dependency-groups]` groups) all funnel through here.
+/// build, project, optional and dependency-group arrays all use this helper.
 fn collect_pep508_array(
     arr: &toml_edit::Array,
     section: DependencySection,
@@ -239,14 +265,10 @@ fn collect_poetry_table(
     }
 }
 
-/// Walk a PEP 508 array; on the first element whose name matches
-/// `update.name`, rewrite its version constraint via
-/// [`replace_version_in_pep508`], preserving the element's decor exactly.
+/// Rewrite the first matching name and constraint. Repeated declarations
+/// receive a plan apiece and can have different environment markers.
 ///
 /// Returns `true` if a match was found (caller should stop searching).
-///
-/// Faithful extraction of the existing PEP 621 main-array inner loop — same
-/// matching predicate, same decor preservation, no semantic drift.
 fn apply_to_pep508_array(arr: &mut toml_edit::Array, update: &PlannedUpdate) -> bool {
     let update_name_norm = normalize_pep503(&update.name);
     for item in arr.iter_mut() {
@@ -256,7 +278,9 @@ fn apply_to_pep508_array(arr: &mut toml_edit::Array, update: &PlannedUpdate) -> 
         if !spec_name_matches_normalized(spec_str, &update_name_norm) {
             continue;
         }
-        let new_spec = replace_version_in_pep508(spec_str, &update.to);
+        let Some(new_spec) = replace_version_in_pep508(spec_str, &update.from, &update.to) else {
+            continue;
+        };
         // Preserve the element's surrounding decor (leading newline +
         // indentation, trailing whitespace/comment) — a fresh `Formatted::new`
         // carries empty decor, which would collapse a multi-line array onto a
@@ -287,27 +311,22 @@ fn split_pep508_name(spec: &str) -> (&str, &str) {
     spec.split_at(name_end)
 }
 
-/// Parse a PEP 508 dependency spec like `"requests>=2.28.0"` or `"flask~=2.0"`.
-///
-/// Returns `None` for specs without version constraints (e.g., bare `"requests"`).
-fn parse_pep508_spec(spec: &str, section: DependencySection) -> Option<DependencySpec> {
-    let (name, rest) = split_pep508_name(spec);
-    if name.is_empty() {
-        return None;
-    }
-    let rest = rest.trim();
-
-    // Remove extras like [security] before version
-    let rest = if rest.starts_with('[') {
-        rest.find(']').map_or(rest, |i| rest[i + 1..].trim())
+fn pep508_constraint(rest: &str) -> &str {
+    // Markers may contain brackets of their own. Split before reading extras.
+    let rest = rest.split(';').next().unwrap_or("").trim();
+    if rest.starts_with('[') {
+        rest.split_once(']')
+            .map_or("", |(_, constraint)| constraint.trim())
     } else {
         rest
-    };
+    }
+}
 
-    // Remove environment markers like ; python_version >= "3.8"
-    let rest = rest.split(';').next().unwrap_or("").trim();
-
-    if rest.is_empty() {
+/// Parse a versioned PEP 508 dependency such as `requests[security]>=2.28.0`.
+fn parse_pep508_spec(spec: &str, section: DependencySection) -> Option<DependencySpec> {
+    let (name, rest) = split_pep508_name(spec);
+    let rest = pep508_constraint(rest);
+    if name.is_empty() || rest.is_empty() {
         return None; // No version constraint
     }
 
@@ -318,6 +337,11 @@ fn parse_pep508_spec(spec: &str, section: DependencySection) -> Option<Dependenc
 
     if is_wildcard_req(rest) {
         return None; // `*`, `==*`, etc. already mean "any version"
+    }
+    if section == DependencySection::BuildDependencies
+        && (rest.contains('*') || rest.parse::<pep440_rs::VersionSpecifiers>().is_err())
+    {
+        return None;
     }
 
     Some(DependencySpec {
@@ -352,22 +376,16 @@ fn normalize_pep503(name: &str) -> String {
     name.to_lowercase().replace(['-', '.'], "_")
 }
 
-/// Replace the version constraint in a PEP 508 spec string.
-fn replace_version_in_pep508(spec: &str, new_version: &str) -> String {
-    let (name, rest) = split_pep508_name(spec);
-
-    // Check for extras
-    let (extras, rest) = if rest.starts_with('[') {
-        rest.find(']')
-            .map_or(("", rest), |i| (&rest[..=i], rest[i + 1..].trim_start()))
-    } else {
-        ("", rest.trim_start())
-    };
-
-    // Check for environment markers
-    let marker = rest.find(';').map_or("", |i| &rest[i..]);
-
-    format!("{name}{extras}{new_version}{marker}")
+/// Keep extras, whitespace and markers exactly as declared.
+fn replace_version_in_pep508(spec: &str, from: &str, to: &str) -> Option<String> {
+    let (_, rest) = split_pep508_name(spec);
+    if pep508_constraint(rest) != from {
+        return None;
+    }
+    let end = spec.split(';').next().unwrap_or("").trim_end().len();
+    let mut next = spec.to_owned();
+    next.replace_range(end - from.len()..end, to);
+    Some(next)
 }
 
 /// Check if a version requirement is an unresolvable wildcard like `*` or `==*`.
@@ -485,7 +503,11 @@ mod tests {
         #[case] new_version: &str,
         #[case] expected: &str,
     ) {
-        assert_eq!(replace_version_in_pep508(spec, new_version), expected);
+        let (_, rest) = split_pep508_name(spec);
+        assert_eq!(
+            replace_version_in_pep508(spec, pep508_constraint(rest), new_version).as_deref(),
+            Some(expected)
+        );
     }
 
     #[rstest]
@@ -540,6 +562,17 @@ mod tests {
     );
 
     #[rstest]
+    #[case::build_requirements(
+        "[build-system]\nrequires = [\"maturin>=1.17.1,<2.0\", \"backend[extra]==1.2; python_version >= '3.9'\"]\nbuild-backend = \"maturin\"\n",
+        2,
+        Some((Some("maturin"), Some(">=1.17.1,<2.0"), Some(DependencySection::BuildDependencies))),
+    )]
+    #[case::invalid_build_requirement_array(
+        "[build-system]\nrequires = [123, {version='1'}, '', 'wheel', 'bad==*', 'bad==1.*', 'bad>=oops1', 'bad[extra>=1', 'bad[;]>=1234', 'local @ https://example.com/file.whl']\n",
+        0,
+        None
+    )]
+    #[case::not_a_build_array("[build-system]\nrequires = 'pkg>=1.0'\n", 0, None)]
     #[case::pep621_dependencies(
         "\n[project]\nname = \"my-project\"\ndependencies = [\n    \"requests>=2.28.0\",\n    \"flask~=2.0\",\n    \"click>=8.0,<9.0\",\n]\n",
         3,
@@ -737,6 +770,64 @@ dependencies = [
                 "expected substring `{needle}` in result:\n{result}"
             );
         }
+    }
+
+    #[test]
+    fn identical_pins_in_other_sections_are_not_patch_targets() {
+        let text = concat!(
+            "[project]\ndependencies = [\"pkg>=1.0\"]\n",
+            "[project.optional-dependencies]\nextra = [\"pkg>=1.0\"]\n",
+            "[build-system]\nrequires = [\"pkg>=1.0\"]\n",
+        );
+        let mut manifest = PyProjectManifest::parse(text).unwrap();
+        let updates = rows_to_updates(&[(
+            "pkg",
+            DependencySection::OptionalDependencies,
+            ">=1.0",
+            ">=2.0",
+        )]);
+        assert_eq!(
+            manifest.apply_updates(&updates),
+            text.replace("extra = [\"pkg>=1.0", "extra = [\"pkg>=2.0")
+        );
+    }
+
+    #[test]
+    fn build_updates_only_rewrite_the_matching_pin() {
+        let text = concat!(
+            "[project]\ndependencies = [\"backend>=1.0\"]\n",
+            "[build-system]\nrequires = [\n",
+            "    \"backend @ https://example.com/file.whl\",\n",
+            "    \"backend>=1.0,<2.0\",\n",
+            "    \"backend[extra] >=1.0  ; python_version >= '3.11'\", # keep\n",
+            "    \"backend>=1.0; python_version < '3.11'\",\n",
+            "]\nbuild-backend = \"backend\"\n",
+        );
+        let mut manifest = PyProjectManifest::parse(text).unwrap();
+        let updates = rows_to_updates(&[
+            (
+                "backend",
+                DependencySection::BuildDependencies,
+                ">=1.0",
+                ">=1.1",
+            ),
+            (
+                "backend",
+                DependencySection::BuildDependencies,
+                ">=1.0",
+                ">=1.1",
+            ),
+            (
+                "backend",
+                DependencySection::BuildDependencies,
+                ">=9.0",
+                ">=9.1",
+            ),
+        ]);
+        let expected = text
+            .replace(">=1.0  ;", ">=1.1  ;")
+            .replace(">=1.0;", ">=1.1;");
+        assert_eq!(manifest.apply_updates(&updates), expected);
     }
 
     #[test]

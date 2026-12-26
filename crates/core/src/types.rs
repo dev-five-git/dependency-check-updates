@@ -168,7 +168,7 @@ pub enum DependencySection {
     PeerDependencies,
     /// Node.js `optionalDependencies` and PEP 621 `[project.optional-dependencies]`.
     OptionalDependencies,
-    /// Rust `[build-dependencies]`.
+    /// Rust `[build-dependencies]` and Python `[build-system] requires`.
     BuildDependencies,
     /// Rust `[workspace.dependencies]`.
     WorkspaceDependencies,

@@ -67,16 +67,17 @@ jobs:
     name: Coverage Test
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-    container:
-      image: xd009642/tarpaulin:develop-nightly
-      options: --security-opt seccomp=unconfined
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           components: clippy, rustfmt
+      - name: Install cargo-tarpaulin
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-tarpaulin
       - name: Build
         run: cargo check
       - name: Lint
