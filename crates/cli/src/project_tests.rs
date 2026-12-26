@@ -1460,6 +1460,139 @@ async fn workspace_batches_preserve_manifest_order_sections_and_failures() {
 }
 
 #[tokio::test]
+async fn python_only_rewrites_safe_constraints_and_keeps_exact_release_pins() {
+    dependency_check_updates_core::http::install_default_tls_provider();
+    let server = MockServer::start().await;
+    metadata(&server, "/wheel/json", r#"{"info":{"version":"2.1.3"}}"#).await;
+    metadata(
+        &server,
+        "/crates/wheel/versions",
+        r#"{"versions":[{"num":"2.1.3","yanked":false}]}"#,
+    )
+    .await;
+    let registry = ToolRegistry::with_endpoints(Endpoints {
+        pypi: server.uri(),
+        crates_io: server.uri(),
+        ..Endpoints::default()
+    });
+    let tmp = TempDir::new().unwrap();
+    let pyproject = concat!(
+        "[build-system]\nrequires = [\"wheel>1\", \"wheel!=1\", \"wheel<1\", \"wheel<=1\", \"wheel==1.2\"]\n",
+        "[project]\ndependencies = [\"wheel<=1.2\", \"wheel== 1.2\"]\n",
+        "[project.optional-dependencies]\nextra = [\"wheel!=1.0\", \"wheel~=1.2\"]\n",
+        "[dependency-groups]\ntest = [\"wheel>1.0\", \"wheel>=1.2\"]\n",
+    );
+    write(tmp.path(), "pyproject.toml", pyproject);
+    write(
+        tmp.path(),
+        "Cargo.toml",
+        "[build-dependencies]\nwheel = \"1.2\"\n",
+    );
+    let cli = Cli::parse_from(["dcu", "-u", "--format", "json-report"]);
+    let report = execute_at(&cli, tmp.path(), &registry, false)
+        .await
+        .unwrap();
+    let json = report.json(cli.format).unwrap();
+    assert_eq!(json["summary"]["checked"], 12);
+    assert_eq!(json["summary"]["updated"], 5);
+    for row in json["items"].as_array().unwrap() {
+        assert_eq!(row["selected"], "2.1.3");
+        let from = row["from"].as_str().unwrap();
+        if from.starts_with(['!', '<']) || (from.starts_with('>') && !from.starts_with(">=")) {
+            assert!(row["to"].is_null());
+            assert_eq!(row["updated"], false);
+        }
+    }
+    let expected = pyproject
+        .replace("==1.2", "==2.1.3")
+        .replace("== 1.2", "== 2.1.3")
+        .replace("~=1.2", "~=2.1")
+        .replace(">=1.2", ">=2.1");
+    assert_eq!(read(tmp.path(), "pyproject.toml"), expected);
+    assert_eq!(
+        read(tmp.path(), "Cargo.toml"),
+        "[build-dependencies]\nwheel = \"2.1\"\n"
+    );
+}
+
+#[tokio::test]
+async fn python_build_requirements_share_lookups_and_keep_compound_ranges() {
+    dependency_check_updates_core::http::install_default_tls_provider();
+    let server = MockServer::start().await;
+    metadata(&server, "/maturin/json", r#"{"info":{"version":"1.18.0"}}"#).await;
+    let registry = ToolRegistry::with_endpoints(Endpoints {
+        pypi: server.uri(),
+        ..Endpoints::default()
+    });
+    let tmp = TempDir::new().unwrap();
+    let name = "bridge/python/pyproject.toml";
+    let text = concat!(
+        "[build-system]\r\nrequires = [\r\n",
+        "    \"maturin>=1.17.1,<2.0\", # preserve the upper bound\r\n",
+        "    \"missing==1.0.0\",\r\n",
+        "]\r\nbuild-backend = \"maturin\"\r\n",
+        "[project]\r\ndependencies = [\"maturin==1.17.0\"]\r\n",
+    );
+    write(tmp.path(), name, text);
+    let cli = Cli::parse_from([
+        "dcu",
+        "-d",
+        "-u",
+        "--fail-on-incomplete",
+        "--format",
+        "json-report",
+    ]);
+    let report = execute_at(&cli, tmp.path(), &registry, false)
+        .await
+        .unwrap();
+    assert!(report.incomplete());
+    let json = report.json(cli.format).unwrap();
+    assert_eq!(json["applyOutcome"], "aborted");
+    assert_eq!(json["summary"]["checked"], 3);
+    let items = json["items"].as_array().unwrap();
+    let build = items
+        .iter()
+        .find(|item| item["from"] == ">=1.17.1,<2.0")
+        .unwrap();
+    assert_eq!(build["section"], "build-dependencies");
+    assert_eq!(build["latest"], "1.18.0");
+    assert_eq!(build["selected"], "1.18.0");
+    assert!(build["to"].is_null());
+    assert!(
+        items
+            .iter()
+            .any(|item| item["name"] == "missing" && item["status"] == "failed")
+    );
+    assert_eq!(read(tmp.path(), name), text);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/maturin/json")
+            .count(),
+        1
+    );
+
+    metadata(&server, "/backend/json", r#"{"info":{"version":"2.1.0"}}"#).await;
+    let text = text.replace(
+        "missing==1.0.0",
+        "backend[extra] ==1.0.0 ; python_version >= '3.11'",
+    );
+    write(tmp.path(), name, &text);
+    let report = execute_at(&cli, tmp.path(), &registry, false)
+        .await
+        .unwrap();
+    assert!(!report.incomplete());
+    assert_eq!(report.summary().updated, 2);
+    let expected = text
+        .replace("==1.17.0", "==1.18.0")
+        .replace("==1.0.0", "==2.1.0");
+    assert_eq!(read(tmp.path(), name), expected);
+}
+
+#[tokio::test]
 async fn duplicate_metadata_is_shared_but_targets_and_executions_are_independent() {
     let (server, registry) = registry().await;
     let tmp = TempDir::new().unwrap();

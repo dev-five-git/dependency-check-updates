@@ -19,7 +19,7 @@ use crate::cli::{Cli, OutputFormat};
 use crate::compatibility;
 use crate::logging::init_tracing;
 use crate::output;
-use crate::pipeline::{compute_updates, filter_deps};
+use crate::pipeline::{compute_python_updates, compute_updates, filter_deps};
 use crate::project::{self, Document, ProjectHandler};
 use crate::report::{ApplyOutcome, Diagnostic, Item, ProjectRow, RunReport, Status};
 use crate::tool_registry::ToolRegistry;
@@ -594,10 +594,13 @@ where
         .iter()
         .enumerate()
         .map(|(i, j)| {
-            (
-                j.manifest_ref.path.clone(),
-                compute_updates(&j.deps, resolved_map[i].as_deref().unwrap_or(&[])),
-            )
+            let resolved = resolved_map[i].as_deref().unwrap_or(&[]);
+            let updates = if j.manifest_ref.kind == ManifestKind::PyProjectToml {
+                compute_python_updates(&j.deps, resolved)
+            } else {
+                compute_updates(&j.deps, resolved)
+            };
+            (j.manifest_ref.path.clone(), updates)
         })
         .collect();
     let suggestions = crate::compatible::suggest(

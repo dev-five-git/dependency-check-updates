@@ -56,7 +56,7 @@ fn strip_build_metadata(v: &str) -> &str {
 
 /// Whether a section's registry resolves a ref that must be written verbatim.
 ///
-/// Registry ecosystems (npm, crates.io, `PyPI`) return a canonical `x.y.z`
+/// Registry ecosystems (npm and crates.io) return a canonical `x.y.z`
 /// version, and the pipeline re-shapes it to the user's pin precision. The
 /// tag-addressed ecosystems instead resolve a *name that must exist* — a git
 /// tag, a container tag — and their registries already did that shaping while
@@ -83,6 +83,35 @@ fn plan_update(dep: &DependencySpec, to: String) -> PlannedUpdate {
     }
 }
 
+fn selected_version<'a>(
+    dep: &DependencySpec,
+    result: &'a Result<ResolvedVersion, DcuError>,
+) -> Option<&'a str> {
+    let resolved = result.as_ref().inspect_err(|e| warn!("{e}")).ok()?;
+    let selected = resolved.selected.as_deref();
+    if selected.is_none() {
+        debug!(package = %dep.name, "no version selected by registry");
+    }
+    selected
+}
+
+/// Python shares dependency sections with Cargo and npm but uses PEP 440.
+pub(crate) fn compute_python_updates(
+    deps: &[DependencySpec],
+    resolved: &[(usize, Result<ResolvedVersion, DcuError>)],
+) -> Vec<PlannedUpdate> {
+    resolved
+        .iter()
+        .filter_map(|(index, result)| {
+            let dep = &deps[*index];
+            let selected = selected_version(dep, result)?;
+            let to =
+                dependency_check_updates_python::PythonHandler::updated_requirement(dep, selected)?;
+            Some(plan_update(dep, to))
+        })
+        .collect()
+}
+
 /// Compute planned updates from resolved versions.
 ///
 /// The rewrite policy is chosen per dependency via
@@ -98,18 +127,7 @@ pub(crate) fn compute_updates(
     for (idx, result) in resolved {
         let dep = &deps[*idx];
 
-        let resolved = match result {
-            Ok(r) => r,
-            Err(e) => {
-                // Surface the error's full Display — without it, users hit
-                // GitHub rate limits and never see the GITHUB_TOKEN hint.
-                warn!("{e}");
-                continue;
-            }
-        };
-
-        let Some(selected) = &resolved.selected else {
-            debug!(package = %dep.name, "no version selected by registry");
+        let Some(selected) = selected_version(dep, result) else {
             continue;
         };
 
@@ -541,6 +559,7 @@ mod tests {
             }),
         )];
         assert!(compute_updates(&deps, &resolved).is_empty());
+        assert!(compute_python_updates(&deps, &resolved).is_empty());
     }
 
     #[test]
@@ -554,6 +573,20 @@ mod tests {
             }),
         )];
         assert!(compute_updates(&deps, &resolved).is_empty());
+    }
+
+    #[test]
+    fn latest_is_not_a_fallback_for_a_missing_target_match() {
+        let deps = [dep("pkg", "==1.0")];
+        let resolved = [(
+            0,
+            Ok(ResolvedVersion {
+                latest: Some("2.0".into()),
+                selected: None,
+            }),
+        )];
+        assert!(compute_updates(&deps, &resolved).is_empty());
+        assert!(compute_python_updates(&deps, &resolved).is_empty());
     }
 
     #[test]

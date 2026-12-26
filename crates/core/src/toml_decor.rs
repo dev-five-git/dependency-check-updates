@@ -10,6 +10,42 @@
 
 use toml_edit::Formatted;
 
+/// TOML serialization normalizes CRLF to LF and can add a trailing newline.
+/// Version edits leave the line structure intact, including in mixed files.
+#[must_use]
+pub fn restore_toml_line_endings(original: &str, mut edited: String) -> String {
+    if !original.ends_with('\n') && edited.ends_with('\n') {
+        edited.pop();
+    }
+    if !original.contains("\r\n") {
+        return edited;
+    }
+    let mut output = String::with_capacity(edited.len().max(original.len()));
+    let mut lines = original.split_inclusive('\n');
+    for line in edited.split_inclusive('\n') {
+        if let Some(content) = line.strip_suffix('\n')
+            && lines.next().is_some_and(|src| src.ends_with("\r\n"))
+        {
+            output.push_str(content.trim_end_matches('\r'));
+            output.push_str("\r\n");
+        } else {
+            output.push_str(line);
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_and_unterminated_lines_survive_toml_serialization() {
+    let original = "[project]\r\n# hello\nversion = '1'";
+    let edited = "[project]\n# hello\nversion = '2'\n";
+    assert_eq!(
+        restore_toml_line_endings(original, edited.into()),
+        original.replace('1', "2")
+    );
+}
+
 /// Replace the inner string of a [`Formatted<String>`] while preserving its
 /// surrounding decor (leading/trailing whitespace, attached comments).
 ///
