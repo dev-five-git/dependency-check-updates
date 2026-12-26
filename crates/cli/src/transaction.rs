@@ -157,7 +157,14 @@ struct ReceiptEntry<'a> {
 
 fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
 }
 
 // Stable sibling lock identities survive atomic target replacement. Do not
@@ -1360,7 +1367,7 @@ mod tests {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("{}", e.detail));
-        assert!(pending(dir.path()).unwrap().is_empty());
+        assert_eq!(pending(dir.path()).unwrap(), Vec::<PathBuf>::new());
     }
 
     // A child test process exits without running destructors, reproducing
@@ -1571,10 +1578,9 @@ mod tests {
         assert!(error.detail.contains("pending update receipt"));
         assert_eq!(std::fs::read(&path).unwrap(), original);
         recover(dir.path(), false).unwrap();
-        assert!(
-            pending_for(std::iter::once(path.as_path()))
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            pending_for(std::iter::once(path.as_path())).unwrap(),
+            Vec::<PathBuf>::new()
         );
         commit(
             dir.path().parent().unwrap(),
@@ -1624,10 +1630,9 @@ mod tests {
             receipt: dir.path().join(".dcu-transaction-gone.json"),
         };
         std::fs::write(&marker, serde_json::to_vec(&receipt).unwrap()).unwrap();
-        assert!(
-            pending_for(changes.iter().map(|c| c.path.as_path()))
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            pending_for(changes.iter().map(|c| c.path.as_path())).unwrap(),
+            Vec::<PathBuf>::new()
         );
         assert!(marker.exists(), "read-only queries must not clean markers");
         commit(dir.path(), changes).unwrap_or_else(|e| panic!("{}", e.detail));
@@ -1719,7 +1724,7 @@ mod tests {
             std::fs::read(dir.path().join("b.toml")).unwrap(),
             b"old\r\n"
         );
-        assert!(pending(dir.path()).unwrap().is_empty());
+        assert_eq!(pending(dir.path()).unwrap(), Vec::<PathBuf>::new());
     }
 
     #[cfg(windows)]

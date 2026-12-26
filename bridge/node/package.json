@@ -62,7 +62,7 @@
     "test": "bun run build:debug && bun test"
   },
   "devDependencies": {
-    "@napi-rs/cli": "^3.8",
-    "npm-package-arg": "^13"
+    "@napi-rs/cli": "^3.13.0",
+    "npm-package-arg": "^14.0.0"
   }
 }

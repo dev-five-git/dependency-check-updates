@@ -1294,7 +1294,7 @@ mod tests {
     fn quoted_repository_and_definition_text_is_not_executable_gradle() {
         let text = "val documentation = \"\"\"\nmaven { url = uri(\"https://fake.example\") }\nval fakeVersion = \"1.0\"\n\"\"\"\n";
         let doc = parse(text, Path::new("build.gradle.kts")).unwrap();
-        assert!(doc.repositories.is_empty());
+        assert_eq!(doc.repositories, Vec::<String>::new());
         assert!(doc.definitions.iter().all(|d| d.key != "fakeVersion"));
         let unclosed =
             "val documentation = \"\"\"\nimplementation(\"g:fake:1.0\")\n// still inside text\n";
@@ -1378,7 +1378,7 @@ maven { url = 'https://fake.invalid' }
         let doc = parse(text, Path::new("build.gradle.kts")).unwrap();
         assert!(doc.entries.is_empty());
         assert!(doc.definitions.is_empty());
-        assert!(doc.repositories.is_empty());
+        assert_eq!(doc.repositories, Vec::<String>::new());
         assert!(
             parse("irrelevant", Path::new("unknown.txt"))
                 .unwrap()

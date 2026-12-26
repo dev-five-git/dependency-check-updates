@@ -229,12 +229,13 @@ impl DockerRegistry {
         }
 
         // Step 2: fan out the fetches.
-        let fetched =
-            futures::future::join_all(unique.into_iter().map(|(host, repository)| async move {
+        let fetched = futures_util::future::join_all(unique.into_iter().map(
+            |(host, repository)| async move {
                 let result = self.fetch_tags(&host, &repository).await;
                 (cache_key(&host, &repository), result)
-            }))
-            .await;
+            },
+        ))
+        .await;
 
         let mut prepared: HashMap<String, Result<PreparedTags, String>> =
             HashMap::with_capacity(fetched.len());
@@ -456,7 +457,7 @@ mod tests {
     /// Idempotent rustls provider install. Returning `Err` (already set) is the
     /// expected steady state once any test has run — `let _ =` swallows it.
     fn install_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
     }
 
     fn dep(name: &str, tag: &str) -> DependencySpec {

@@ -3,10 +3,13 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
+use clap::builder::styling::AnsiColor;
 use dependency_check_updates_core::{
     BumpType, PlannedUpdate, split_numeric_head, strip_range_prefix,
 };
-use owo_colors::OwoColorize;
+
+// Reset only the foreground so surrounding terminal styles survive a version.
+const RESET_FG: &str = "\x1b[39m";
 
 /// Determine the type of version bump by comparing version strings.
 #[must_use]
@@ -56,11 +59,12 @@ fn colorize_version(version: &str, bump: BumpType, use_color: bool) -> Cow<'_, s
     if !use_color {
         return Cow::Borrowed(version);
     }
-    match bump {
-        BumpType::Major => Cow::Owned(format!("{}", version.red())),
-        BumpType::Minor => Cow::Owned(format!("{}", version.cyan())),
-        BumpType::Patch => Cow::Owned(format!("{}", version.green())),
-    }
+    let color = match bump {
+        BumpType::Major => AnsiColor::Red,
+        BumpType::Minor => AnsiColor::Cyan,
+        BumpType::Patch => AnsiColor::Green,
+    };
+    Cow::Owned(format!("{}{version}{RESET_FG}", color.render_fg()))
 }
 
 /// Render a table of planned updates in ncu-style format.
@@ -142,7 +146,8 @@ pub fn render_header(path: &str, upgrading: bool) -> String {
 pub fn render_footer(path: &str, upgrading: bool, has_updates: bool, use_color: bool) -> String {
     if !has_updates {
         let smiley = if use_color {
-            format!("{}", ":)".green().bold())
+            let style = AnsiColor::Green.on_default().bold();
+            format!("{style}:){RESET_FG}{style:#}")
         } else {
             ":)".to_owned()
         };
@@ -153,7 +158,7 @@ pub fn render_footer(path: &str, upgrading: bool, has_updates: bool, use_color: 
         "Run your package manager to install new versions.\n".to_owned()
     } else {
         let cmd = if use_color {
-            format!("{}", "dcu -u".cyan())
+            format!("{}dcu -u{RESET_FG}", AnsiColor::Cyan.render_fg())
         } else {
             "dcu -u".to_owned()
         };
@@ -243,7 +248,7 @@ mod tests {
     #[test]
     fn test_render_table_empty() {
         let output = render_table(&[], false);
-        assert!(output.is_empty());
+        assert_eq!(output, "");
     }
 
     #[rstest]
@@ -276,36 +281,19 @@ mod tests {
     }
 
     #[rstest]
-    // Colored cases assert the bare version digits survive and that the
-    // returned string is NOT equal to the input (ANSI escapes were applied).
-    #[case::major_with_color("^2.0.0", BumpType::Major, true, "2.0.0", false)]
-    #[case::minor_with_color("^1.1.0", BumpType::Minor, true, "1.1.0", false)]
-    #[case::patch_with_color("^1.0.1", BumpType::Patch, true, "1.0.1", false)]
-    // No color: the result must equal the input verbatim (and be borrowed).
-    #[case::no_color("^2.0.0", BumpType::Major, false, "^2.0.0", true)]
+    #[case::major_with_color("^2.0.0", BumpType::Major, true, "\x1b[31m^2.0.0\x1b[39m")]
+    #[case::minor_with_color("^1.1.0", BumpType::Minor, true, "\x1b[36m^1.1.0\x1b[39m")]
+    #[case::patch_with_color("^1.0.1", BumpType::Patch, true, "\x1b[32m^1.0.1\x1b[39m")]
+    #[case::no_color("^2.0.0", BumpType::Major, false, "^2.0.0")]
     fn colorize_version_cases(
         #[case] version: &str,
         #[case] bump: BumpType,
         #[case] use_color: bool,
-        #[case] expected_substr: &str,
-        #[case] expect_equal_input: bool,
+        #[case] expected: &str,
     ) {
         let result = colorize_version(version, bump, use_color);
-        assert!(
-            result.contains(expected_substr),
-            "{result:?} should contain {expected_substr:?}"
-        );
-        if expect_equal_input {
-            assert_eq!(result.as_ref(), version);
-            // Verify the no-color path returns a borrowed Cow
-            assert!(matches!(result, Cow::Borrowed(_)));
-        } else {
-            assert_ne!(
-                result.as_ref(),
-                version,
-                "expected ANSI color codes to be applied"
-            );
-        }
+        assert_eq!(result, expected);
+        assert_eq!(matches!(result, Cow::Borrowed(_)), !use_color);
     }
 
     #[test]

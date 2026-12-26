@@ -213,7 +213,7 @@ mod tests {
     async fn local_reports_use_fixed_metadata_and_never_confuse_missing_failed_and_current() {
         use crate::tool_registry::Endpoints;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/node"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([

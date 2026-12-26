@@ -9,6 +9,7 @@ use serde::de::{IgnoredAny, MapAccess, Visitor};
 use tokio::sync::Semaphore;
 use tracing::{debug, trace};
 
+use dependency_check_updates_core::version::{PackageVersions, resolve_packages};
 use dependency_check_updates_core::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, DcuError, DependencySpec, MetadataCache, ResolvedVersion,
     TargetLevel, current_req_is_prerelease,
@@ -178,6 +179,45 @@ impl NpmRegistry {
         dep: &DependencySpec,
         target: TargetLevel,
     ) -> Result<ResolvedVersion, DcuError> {
+        let stable_latest = target == TargetLevel::Latest
+            && !current_req_is_prerelease::<node_semver::Version>(&dep.current_req);
+        Ok(self
+            .prepare(dep, target, stable_latest)
+            .await?
+            .select(dep, target))
+    }
+
+    /// Prepare one response per package and select independently in input order.
+    pub async fn resolve_batch(
+        &self,
+        deps: &[DependencySpec],
+        target: TargetLevel,
+    ) -> Vec<(usize, Result<ResolvedVersion, DcuError>)> {
+        self.resolve_batch_refs(deps, target).await
+    }
+
+    /// Resolve declarations borrowed from multiple manifests without cloning them.
+    pub async fn resolve_batch_refs<'a>(
+        &self,
+        deps: impl IntoIterator<Item = &'a DependencySpec>,
+        target: TargetLevel,
+    ) -> Vec<(usize, Result<ResolvedVersion, DcuError>)> {
+        resolve_packages(
+            "npm",
+            deps,
+            target,
+            |dep| &dep.name,
+            |dep, stable_latest| self.prepare(dep, target, stable_latest),
+        )
+        .await
+    }
+
+    async fn prepare(
+        &self,
+        dep: &DependencySpec,
+        target: TargetLevel,
+        stable_latest: bool,
+    ) -> Result<PackageVersions<node_semver::Version>, DcuError> {
         // `newest` needs publish timestamps, which only the full packument
         // carries; every other target uses the cheaper abbreviated format.
         let mut info = self
@@ -186,82 +226,16 @@ impl NpmRegistry {
 
         let latest = info.dist_tags.take().and_then(|dt| dt.latest);
 
-        // Detect if the user's current requirement is a prerelease. When it is,
-        // we cannot use the dist-tags.latest fast path because the user may be
-        // ahead of the stable `latest` tag (e.g. `2.0.0-rc.37` while
-        // dist-tags.latest points at `1.1.20`), and we must consider the full
-        // sorted version list to preserve the "prerelease tail" policy.
-        let current_is_prerelease =
-            current_req_is_prerelease::<node_semver::Version>(&dep.current_req);
-
-        // Fast path: Latest + current is stable → return dist-tags.latest directly.
-        let selected = if target == TargetLevel::Latest && !current_is_prerelease {
-            trace!(
-                package = %dep.name,
-                latest = ?latest,
-                "fast path: using dist-tags.latest directly"
-            );
+        let selected = if stable_latest {
             latest.clone()
+        } else if target == TargetLevel::Newest {
+            newest_by_date(&info)
         } else {
-            let all_versions = extract_sorted_versions(&info);
-            trace!(
-                package = %dep.name,
-                version_count = all_versions.len(),
-                latest = ?latest,
-                current_is_prerelease,
-                "fetched version list"
-            );
-            if target == TargetLevel::Newest {
-                // Most recently published by date (from the `time` map), which
-                // can differ from the highest version number.
-                newest_by_date(&info, &all_versions)
-                    .or_else(|| all_versions.last().map(ToString::to_string))
-            } else {
-                // Shared strip→parse→select sequence centralised in `core`;
-                // npm's `latest` (dist-tags) doubles as the fallback for the
-                // stable-`Latest` and unparseable-`Minor`/`Patch` cases.
-                dependency_check_updates_core::parse_and_select(
-                    &dep.current_req,
-                    &all_versions,
-                    target,
-                    latest.as_deref(),
-                )
-            }
+            let versions = extract_sorted_versions(&info);
+            trace!(package = %dep.name, version_count = versions.len(), ?latest, "fetched version list");
+            return Ok(PackageVersions::Sorted { latest, versions });
         };
-
-        // NOTE: we do NOT filter out versions that satisfy the current range.
-        // ncu-style behavior updates the manifest spec itself (e.g., ^18.0.0 → ^18.2.0)
-        // even though ^18.0.0 semver-covers 18.2.0. The bare-version comparison in
-        // `compute_updates` is the single source of truth for "already up to date".
-
-        debug!(
-            package = %dep.name,
-            current = %dep.current_req,
-            selected = ?selected,
-            target = %target,
-            "resolved version"
-        );
-
-        Ok(ResolvedVersion { latest, selected })
-    }
-
-    /// Resolve versions for a batch of dependencies concurrently.
-    ///
-    /// Returns `(index, result)` pairs preserving the original ordering.
-    /// Delegates the `join_all` pipeline to
-    /// [`dependency_check_updates_core::resolve_batch_concurrent`] so the
-    /// concurrency model — no `tokio::spawn`, no per-dep `JoinHandle` /
-    /// `DependencySpec` clones, source-order preserved — lives in exactly one
-    /// place across every per-dep registry.
-    pub async fn resolve_batch(
-        &self,
-        deps: &[DependencySpec],
-        target: TargetLevel,
-    ) -> Vec<(usize, Result<ResolvedVersion, DcuError>)> {
-        dependency_check_updates_core::resolve_batch_concurrent(deps, |dep| {
-            self.resolve_version(dep, target)
-        })
-        .await
+        Ok(PackageVersions::Fixed(ResolvedVersion { latest, selected }))
     }
 }
 
@@ -275,20 +249,23 @@ impl Default for NpmRegistry {
 ///
 /// `time` maps each version string to an ISO-8601 timestamp (plus the meta
 /// keys `created`/`modified`, which never match a parsed version and are thus
-/// ignored). ISO-8601 sorts lexicographically in chronological order. Returns
-/// `None` when `time` is absent (abbreviated packument) so the caller can fall
-/// back to the highest version.
-fn newest_by_date(info: &NpmPackageInfo, all_versions: &[node_semver::Version]) -> Option<String> {
-    let times = info.time.as_ref()?;
-    all_versions
+/// ignored). Prefer the highest version when timestamps tie or are absent.
+fn newest_by_date(info: &NpmPackageInfo) -> Option<String> {
+    info.versions
+        .as_ref()?
+        .0
         .iter()
-        .filter_map(|v| {
-            let s = v.to_string();
-            let t = times.get(&s).and_then(serde_json::Value::as_str)?;
-            Some((t, s))
+        .filter_map(|key| {
+            let version = node_semver::Version::parse(key).ok()?;
+            let timestamp = info.time.as_ref().and_then(|times| {
+                times
+                    .get(&version.to_string())
+                    .and_then(serde_json::Value::as_str)
+            });
+            Some((timestamp, version))
         })
-        .max_by(|a, b| a.0.cmp(b.0))
-        .map(|(_, s)| s)
+        .max()
+        .map(|(_, version)| version.to_string())
 }
 
 /// Extract and sort all version strings from the packument (pre-releases
@@ -331,7 +308,7 @@ mod tests {
     /// `Err` once a provider is already installed, which we swallow).
     #[fixture]
     fn crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
     }
 
     /// Build a sorted version list from the supplied semver strings.
@@ -476,7 +453,7 @@ mod tests {
             time: None,
         };
         let versions = extract_sorted_versions(&info);
-        assert!(versions.is_empty());
+        assert_eq!(versions, []);
     }
 
     /// `versions` is deserialized by a hand-written `Visitor` so the packument's
@@ -737,6 +714,58 @@ mod tests {
         assert_eq!(res2.as_ref().unwrap().latest.as_deref(), Some("1.6.0"));
     }
 
+    #[tokio::test]
+    async fn batch_selection_keeps_targets_accept_formats_and_registries_independent() {
+        use wiremock::matchers::{header, headers};
+        crypto_provider();
+        let server = MockServer::start().await;
+        let mut body = npm_response_body("2.0.0", &["1.0.1", "1.5.0", "2.0.0", "3.0.0-rc.2"]);
+        Mock::given(path("/pkg"))
+            .and(headers(
+                "accept",
+                vec![
+                    "application/vnd.npm.install-v1+json; q=1.0",
+                    "application/json; q=0.8",
+                    "*/*",
+                ],
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        body["time"] = serde_json::json!({"1.5.0":"2026-01-01"});
+        Mock::given(path("/pkg"))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_get(&server, "/other/pkg", npm_response_body("5.0.0", &[])).await;
+        let cache = MetadataCache::new();
+        let registry = NpmRegistry::with_cache(&server.uri(), cache.clone());
+        let deps = [dep("pkg", "^1.0.0"), dep("pkg", "3.0.0-rc.1")];
+        for (target, expected) in [
+            (TargetLevel::Latest, ["2.0.0", "3.0.0-rc.2"]),
+            (TargetLevel::Patch, ["1.0.1", "3.0.0-rc.2"]),
+            (TargetLevel::Minor, ["1.5.0", "3.0.0-rc.2"]),
+            (TargetLevel::Greatest, ["3.0.0-rc.2", "3.0.0-rc.2"]),
+            (TargetLevel::Newest, ["1.5.0", "1.5.0"]),
+        ] {
+            let results = registry.resolve_batch(&deps, target).await;
+            for (i, selected) in expected.into_iter().enumerate() {
+                let answer = results[i].1.as_ref().unwrap();
+                assert_eq!(answer.latest.as_deref(), Some("2.0.0"));
+                assert_eq!(answer.selected.as_deref(), Some(selected), "{target}");
+            }
+        }
+        let other = NpmRegistry::with_cache(&format!("{}/other", server.uri()), cache);
+        let result = other.resolve_batch(&deps, TargetLevel::Latest).await;
+        assert_eq!(
+            result[0].1.as_ref().unwrap().selected.as_deref(),
+            Some("5.0.0")
+        );
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_resolve_version_latest_fast_path(#[from(crypto_provider)] _crypto: ()) {
@@ -766,8 +795,16 @@ mod tests {
     }
 
     #[rstest]
+    #[case(Some("2023-01-01T00:00:00Z"), Some("2024-06-01T00:00:00Z"), "1.5.0")]
+    #[case(Some("2024-06-01T00:00:00Z"), Some("2024-06-01T00:00:00Z"), "2.0.0")]
+    #[case(None, None, "2.0.0")]
     #[tokio::test]
-    async fn test_resolve_version_newest_by_date(#[from(crypto_provider)] _crypto: ()) {
+    async fn test_resolve_version_newest_by_date(
+        #[from(crypto_provider)] _crypto: (),
+        #[case] highest_time: Option<&str>,
+        #[case] lower_time: Option<&str>,
+        #[case] expected: &str,
+    ) {
         let mock_server = MockServer::start().await;
         // 1.5.0 was published most recently even though 2.0.0 is higher. The
         // `time` map (full packument) drives `newest`; `greatest` would differ.
@@ -779,9 +816,8 @@ mod tests {
                 "versions": { "1.0.0": {}, "1.5.0": {}, "2.0.0": {} },
                 "time": {
                     "created": "2021-01-01T00:00:00Z",
-                    "1.0.0": "2022-01-01T00:00:00Z",
-                    "2.0.0": "2023-01-01T00:00:00Z",
-                    "1.5.0": "2024-06-01T00:00:00Z"
+                    "2.0.0": highest_time,
+                    "1.5.0": lower_time
                 }
             }),
         )
@@ -792,7 +828,7 @@ mod tests {
             .resolve_version(&dep("pkg", "^1.0.0"), TargetLevel::Newest)
             .await
             .unwrap();
-        assert_eq!(result.selected.as_deref(), Some("1.5.0"));
+        assert_eq!(result.selected.as_deref(), Some(expected));
     }
 
     #[rstest]

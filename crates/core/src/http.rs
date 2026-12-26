@@ -23,6 +23,16 @@ pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 10;
 /// Default per-request timeout, in seconds.
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 
+/// Initialize the TLS provider for clients built with `rustls-no-provider`.
+/// An application that already installed a provider keeps its original choice.
+pub fn install_default_tls_provider() {
+    #[allow(
+        deprecated,
+        reason = "Keep the existing ring provider on supported targets"
+    )]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Build the shared `reqwest::Client` used by every registry.
 ///
 /// Applies the default timeout and a `dependency-check-updates/<version>`
@@ -89,13 +99,8 @@ pub async fn send_checked(
 /// Drive a batch of per-dependency resolutions concurrently while preserving
 /// the input ordering.
 ///
-/// Every per-ecosystem registry whose `resolve_version` is an `async fn` over
-/// a single dep funnels through this helper. Centralising the
-/// `join_all`-over-`enumerate().map()` pipeline keeps the concurrency model —
-/// no `tokio::spawn`, so no per-dep `JoinHandle` allocation and no
-/// `DependencySpec`/`Arc` clones (each dep is borrowed for the duration of the
-/// `.await`) — defined in one place. Real concurrency still comes from each
-/// registry's `Semaphore`-gated HTTP requests, which cooperate via `.await`.
+/// Use this for independent lookups. For package metadata shared across
+/// requirements, use [`crate::version::resolve_packages`].
 ///
 /// `join_all` preserves the source order of the iterator, so callers can rely
 /// on `result[i].0 == i` and no post-sort is needed.
@@ -107,7 +112,7 @@ where
     F: Fn(&'a DependencySpec) -> Fut,
     Fut: Future<Output = Result<ResolvedVersion, DcuError>>,
 {
-    futures::future::join_all(deps.iter().enumerate().map(|(idx, dep)| {
+    futures_util::future::join_all(deps.iter().enumerate().map(|(idx, dep)| {
         let fut = resolve_one(dep);
         async move { (idx, fut.await) }
     }))
@@ -121,7 +126,7 @@ mod tests {
 
     #[tokio::test]
     async fn checked_requests_preserve_success_and_report_http_and_network_failures() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/ok"))
             .respond_with(ResponseTemplate::new(200))

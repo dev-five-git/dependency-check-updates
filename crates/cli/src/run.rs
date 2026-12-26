@@ -4,12 +4,12 @@ use tracing::{debug, info, trace};
 
 use dependency_check_updates_core::manifest::ManifestHandler;
 use dependency_check_updates_core::{
-    DcuError, DependencySection, DependencySpec, ManifestKind, ResolvedVersion, Scanner,
-    TargetLevel,
+    DcuError, DependencySection, DependencySpec, ManifestKind, PlannedUpdate, ResolvedVersion,
+    Scanner, TargetLevel,
 };
 use dependency_check_updates_docker::{ComposeHandler, DockerRegistry, DockerfileHandler};
 use dependency_check_updates_github::{GitHubActionsRegistry, GitHubHandler};
-use dependency_check_updates_node::{NodeHandler, NpmRegistry};
+use dependency_check_updates_node::NodeHandler;
 use dependency_check_updates_python::{PyPiRegistry, PythonHandler};
 use dependency_check_updates_rust::{CratesIoRegistry, RustHandler};
 
@@ -129,7 +129,7 @@ async fn resolve_workflow(
     let actions: Vec<DependencySpec> = action_indices.iter().map(|&i| deps[i].clone()).collect();
     let images: Vec<DependencySpec> = image_indices.iter().map(|&i| deps[i].clone()).collect();
 
-    let (resolved_actions, resolved_images) = futures::join!(
+    let (resolved_actions, resolved_images) = futures_util::join!(
         resolve_with(github, &actions, |r, d| r.resolve_batch(d, target)),
         resolve_with(docker, &images, |r, d| r.resolve_batch(d, target)),
     );
@@ -184,16 +184,16 @@ fn merge_resolved(
 ///
 /// The `None` arm is unreachable for a non-empty batch: the gating in [`run`]
 /// constructs a registry whenever a dependency of its section exists.
-async fn resolve_with<'a, R, F, Fut>(
+async fn resolve_with<'a, R, D, F, Fut>(
     registry: Option<&'a R>,
-    deps: &'a [DependencySpec],
+    deps: &'a [D],
     call: F,
 ) -> ResolvedBatch
 where
     // The lifetimes are named so the future `call` returns may borrow both
     // arguments; an elided closure signature would force that future to
     // outlive the very references it holds.
-    F: FnOnce(&'a R, &'a [DependencySpec]) -> Fut,
+    F: FnOnce(&'a R, &'a [D]) -> Fut,
     Fut: std::future::Future<Output = ResolvedBatch>,
 {
     match registry {
@@ -206,51 +206,32 @@ fn docker_registry(endpoint: Option<&str>) -> DockerRegistry {
     endpoint.map_or_else(DockerRegistry::new, DockerRegistry::with_base_url)
 }
 
-async fn resolve_individual_job(
-    job: &ManifestJob,
-    npm: Option<&NpmRegistry>,
-    crates_io: Option<&CratesIoRegistry>,
-    pypi: Option<&PyPiRegistry>,
-    registry: &ToolRegistry,
-    target: TargetLevel,
-) -> ResolvedBatch {
-    match job.manifest_ref.kind {
-        ManifestKind::PackageJson => {
-            let ordinary: Vec<_> = job
-                .deps
+/// A batch borrows declarations across files. Keep their coordinates so
+/// interleaved toolchain and library results return to the right rows.
+fn package_specs(
+    jobs: &[ManifestJob],
+    kind: ManifestKind,
+) -> (Vec<(usize, usize)>, Vec<&DependencySpec>) {
+    jobs.iter()
+        .enumerate()
+        .filter(|(_, job)| {
+            job.manifest_ref.kind == kind
+                || (kind == ManifestKind::PackageJson
+                    && job.manifest_ref.kind == ManifestKind::ToolVersions)
+        })
+        .flat_map(|(job_idx, job)| {
+            job.deps
                 .iter()
                 .enumerate()
-                .filter(|(_, d)| d.section != DependencySection::Toolchain)
-                .collect();
-            let specs: Vec<_> = ordinary.iter().map(|(_, d)| (*d).clone()).collect();
-            let mut batch = resolve_with(npm, &specs, |r, deps| r.resolve_batch(deps, target))
-                .await
-                .into_iter()
-                .map(|(i, result)| (ordinary[i].0, result))
-                .collect::<Vec<_>>();
-            batch.extend(resolve_project(job, registry, target).await);
-            batch.sort_by_key(|(i, _)| *i);
-            batch
-        }
-        ManifestKind::CargoToml => {
-            resolve_with(crates_io, &job.deps, |r, deps| {
-                r.resolve_batch(deps, target)
-            })
-            .await
-        }
-        ManifestKind::PyProjectToml => {
-            resolve_with(pypi, &job.deps, |r, deps| r.resolve_batch(deps, target)).await
-        }
-        // These jobs are aggregated by remote_specs, never queried twice.
-        ManifestKind::GitHubWorkflow | ManifestKind::Dockerfile | ManifestKind::DockerCompose => {
-            Vec::new()
-        }
-        ManifestKind::Gradle
-        | ManifestKind::GradleCatalog
-        | ManifestKind::GradleProperties
-        | ManifestKind::GradleWrapper
-        | ManifestKind::ToolVersions => resolve_project(job, registry, target).await,
-    }
+                .filter(move |&(i, dep)| !project_section(dep.section) || npm_tool(job, i))
+                .map(move |(i, dep)| ((job_idx, i), dep))
+        })
+        .unzip()
+}
+
+fn npm_tool(job: &ManifestJob, i: usize) -> bool {
+    job.deps[i].section == DependencySection::Toolchain
+        && source_entry(job, i).is_some_and(crate::tool_registry::npm_tool)
 }
 
 /// Run the dependency-check-updates CLI with the given configuration.
@@ -284,7 +265,7 @@ fn report_error(report: &RunReport) -> DcuError {
 async fn execute(cli: &Cli) -> Result<RunReport, DcuError> {
     // Install rustls crypto provider (reqwest is built with rustls-no-provider).
     // Idempotent: subsequent calls are no-ops.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    dependency_check_updates_core::http::install_default_tls_provider();
 
     init_tracing(cli.verbose);
 
@@ -517,13 +498,7 @@ where
         total_deps, "resolving all versions concurrently"
     );
 
-    // Construct each registry only when at least one non-empty job of the
-    // matching kind exists, so a scan touching only (say) Cargo.toml never
-    // builds the npm/PyPI/GitHub HTTP clients. Each registry is still created
-    // at most once and shared by reference across every manifest of its kind.
-    let npm_registry = registry_for(&manifest_jobs, ManifestKind::PackageJson, || {
-        NpmRegistry::with_cache(&tool_registry.endpoints.npm, tool_registry.cache.clone())
-    });
+    // npm already belongs to the execution's tool registry.
     let crates_registry = registry_for(&manifest_jobs, ManifestKind::CargoToml, || {
         CratesIoRegistry::with_cache(
             &tool_registry.endpoints.crates_io,
@@ -545,33 +520,22 @@ where
             docker_registry(tool_registry.endpoints.docker.as_deref())
         });
 
-    let mut resolve_futures = Vec::with_capacity(manifest_jobs.len());
-    // Keep the existing GitHub/OCI repository/auth-aware batch deduplication,
-    // but batch across files rather than caching authenticated HTTP by URL.
+    let (npm_indices, npm) = package_specs(&manifest_jobs, ManifestKind::PackageJson);
+    let (crate_indices, crates) = package_specs(&manifest_jobs, ManifestKind::CargoToml);
+    let (pypi_indices, pypi) = package_specs(&manifest_jobs, ManifestKind::PyProjectToml);
     let (remote_indices, remote_specs) = remote_specs(&manifest_jobs);
-    for (job_idx, job) in manifest_jobs.iter().enumerate() {
-        if !job.deps.is_empty()
-            && !matches!(
-                job.manifest_ref.kind,
-                ManifestKind::GitHubWorkflow
-                    | ManifestKind::Dockerfile
-                    | ManifestKind::DockerCompose
-            )
-        {
-            let npm = npm_registry.as_ref();
-            let crates_io = crates_registry.as_ref();
-            let pypi = pypi_registry.as_ref();
-            resolve_futures.push(async move {
-                let resolved =
-                    resolve_individual_job(job, npm, crates_io, pypi, tool_registry, cli.target)
-                        .await;
-                (job_idx, resolved)
-            });
-        }
-    }
-
-    let (resolved_results, remote_results) = futures::join!(
-        futures::future::join_all(resolve_futures),
+    let projects = manifest_jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| job.deps.iter().any(|dep| project_section(dep.section)))
+        .map(|(i, job)| async move { (i, resolve_project(job, tool_registry, cli.target).await) });
+    let (project_results, npm_results, crate_results, pypi_results, remote_results) = futures_util::join!(
+        futures_util::future::join_all(projects),
+        tool_registry.npm.resolve_batch_refs(npm, cli.target),
+        resolve_with(crates_registry.as_ref(), &crates, |r, deps| r
+            .resolve_batch_refs(deps.iter().copied(), cli.target)),
+        resolve_with(pypi_registry.as_ref(), &pypi, |r, deps| r
+            .resolve_batch_refs(deps.iter().copied(), cli.target)),
         resolve_workflow(
             &remote_specs,
             github_registry.as_ref(),
@@ -580,17 +544,23 @@ where
         )
     );
 
-    // Build a vec: job_idx -> resolved versions (dense indices, no HashMap needed)
     let mut resolved_map: Vec<Option<ResolvedBatch>> =
         (0..manifest_jobs.len()).map(|_| None).collect();
-    for (job_idx, resolved) in resolved_results {
+    for (job_idx, resolved) in project_results {
         resolved_map[job_idx] = Some(resolved);
     }
-    for (i, result) in remote_results {
-        let (job, dep) = remote_indices[i];
-        resolved_map[job]
-            .get_or_insert_with(Vec::new)
-            .push((dep, result));
+    for (indices, results) in [
+        (npm_indices, npm_results),
+        (crate_indices, crate_results),
+        (pypi_indices, pypi_results),
+        (remote_indices, remote_results),
+    ] {
+        for (i, result) in results {
+            let (job, dep) = indices[i];
+            resolved_map[job]
+                .get_or_insert_with(Vec::new)
+                .push((dep, result));
+        }
     }
     for batch in resolved_map.iter_mut().flatten() {
         batch.sort_by_key(|(i, _)| *i);
@@ -618,23 +588,8 @@ where
     .await;
     if cli.compatible {
         for (job_idx, job) in manifest_jobs.iter().enumerate() {
-            plans
-                .get_mut(&job.manifest_ref.path)
-                .expect("job plan")
-                .retain(|u| {
-                    !job.deps.iter().enumerate().any(|(i, d)| {
-                        suggestions.coupled.contains(&(job_idx, i))
-                            && u.name == d.name
-                            && u.from == d.current_req
-                            && u.section == d.section
-                    })
-                });
-        }
-        for (path, updates) in &suggestions.updates {
-            plans
-                .entry(path.clone())
-                .or_default()
-                .extend(updates.iter().cloned());
+            let plan = plans.get_mut(&job.manifest_ref.path).expect("job plan");
+            apply_compatible(job_idx, job, plan, &suggestions);
         }
     }
     let mut compatibility = std::collections::HashMap::new();
@@ -868,6 +823,8 @@ where
     let remove_lockfile = cli.remove_lockfile_requested();
     let remove_installed = cli.remove_installed_requested();
     let aborted = report.execution_failed || (cli.fail_on_incomplete && report.incomplete());
+    // report_rows appended one item per declaration in manifest order.
+    let mut items = report.items.iter();
     for job in &manifest_jobs {
         if !aborted {
             cleanup_targets.extend(targets_for_job(job, remove_lockfile, remove_installed));
@@ -884,17 +841,11 @@ where
         }
 
         let updates = &plans[&job.manifest_ref.path];
-        let rows: Vec<_> = report
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Project(r) if r.manifest == job.display_path => Some(r),
-                _ => None,
-            })
-            .collect();
-        let incomplete = rows.iter().any(|r| r.status.incomplete());
+        let mut incomplete = false;
         if cli.format == OutputFormat::Table {
-            for row in &rows {
+            for item in items.by_ref().take(job.deps.len()) {
+                let Item::Project(row) = item else { continue };
+                incomplete |= row.status.incomplete();
                 if !matches!(row.status, Status::Update | Status::Current) {
                     println!(
                         " {} [{:?}] current={} latest={} {}",
@@ -980,7 +931,7 @@ fn pending_report(cli: &Cli, receipts: Vec<std::path::PathBuf>) -> Result<RunRep
     Ok(report)
 }
 
-fn project_section(section: DependencySection) -> bool {
+pub(crate) fn project_section(section: DependencySection) -> bool {
     matches!(
         section,
         DependencySection::Maven
@@ -1012,6 +963,32 @@ fn remote_specs(jobs: &[ManifestJob]) -> (Vec<(usize, usize)>, Vec<DependencySpe
         .map(|&(job, dep)| jobs[job].deps[dep].clone())
         .collect();
     (indices, specs)
+}
+
+fn apply_compatible(
+    job_idx: usize,
+    job: &ManifestJob,
+    plan: &mut Vec<PlannedUpdate>,
+    suggestions: &crate::compatible::Suggestions,
+) {
+    if !job.deps.iter().any(|d| project_section(d.section)) {
+        return;
+    }
+    // A verified combination is discovered in solver order. Keep the original
+    // declaration order when merging it with unrelated updates for the table.
+    let mut positions = std::collections::HashMap::new();
+    for (i, dep) in job.deps.iter().enumerate() {
+        let pin = positions
+            .entry((&dep.name, &dep.current_req, dep.section))
+            .or_insert((i, false));
+        pin.1 |= suggestions.coupled.contains(&(job_idx, i));
+    }
+    let position = |u: &PlannedUpdate| positions[&(&u.name, &u.from, u.section)];
+    plan.retain(|u| !position(u).1);
+    if let Some(updates) = suggestions.updates.get(&job.manifest_ref.path) {
+        plan.extend(updates.iter().cloned());
+        plan.sort_by_cached_key(|u| position(u).0);
+    }
 }
 
 fn block_failed_shared_queries(
@@ -1090,7 +1067,7 @@ async fn resolve_project(
         .deps
         .iter()
         .enumerate()
-        .filter(|(_, d)| project_section(d.section))
+        .filter(|&(i, d)| project_section(d.section) && !npm_tool(job, i))
         .map(|(i, dep)| async move {
             let result = match source_entry(job, i) {
                 Some(entry) => registry.resolve(entry, target).await,
@@ -1098,17 +1075,20 @@ async fn resolve_project(
             };
             (i, result)
         });
-    futures::future::join_all(futures).await
+    futures_util::future::join_all(futures).await
 }
 
 pub(crate) fn source_entry(job: &ManifestJob, index: usize) -> Option<&project::Entry> {
+    let document = job.document.as_ref()?;
     let dep = &job.deps[index];
+    if !project_section(dep.section) {
+        return None;
+    }
     let same = |d: &DependencySpec| {
         d.name == dep.name && d.current_req == dep.current_req && d.section == dep.section
     };
     let ordinal = job.deps[..index].iter().filter(|d| same(d)).count();
-    job.document
-        .as_ref()?
+    document
         .entries
         .iter()
         .filter(|e| e.requested && same(&e.dep))
@@ -1118,19 +1098,26 @@ pub(crate) fn source_entry(job: &ManifestJob, index: usize) -> Option<&project::
 pub(crate) fn report_rows(
     job: &ManifestJob,
     resolved: &[(usize, Result<ResolvedVersion, DcuError>)],
-    updates: &[dependency_check_updates_core::PlannedUpdate],
+    updates: &[PlannedUpdate],
     compatibility: Option<&str>,
     preparation_error: Option<&str>,
     upgrade: bool,
 ) -> Vec<ProjectRow> {
+    // Results are in declaration order but may have gaps. Plans can be
+    // filtered or reordered by compatibility checks, so index those by pin.
+    let mut results = resolved.iter().peekable();
+    let mut planned = std::collections::HashMap::with_capacity(updates.len());
+    for update in updates {
+        planned
+            .entry((&update.name, &update.from, update.section))
+            .or_insert(update);
+    }
     job.deps
         .iter()
         .enumerate()
         .map(|(i, dep)| {
-            let result = resolved.iter().find(|(idx, _)| *idx == i).map(|(_, r)| r);
-            let update = updates.iter().find(|u| {
-                u.name == dep.name && u.from == dep.current_req && u.section == dep.section
-            });
+            let result = results.next_if(|(idx, _)| *idx == i).map(|(_, r)| r);
+            let update = planned.get(&(&dep.name, &dep.current_req, dep.section));
             let mut status = if update.is_some() {
                 Status::Update
             } else {
@@ -1233,7 +1220,7 @@ mod tests {
         use crate::tool_registry::Endpoints;
         use clap::Parser;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let child = dir.path().join("child");
@@ -1291,7 +1278,7 @@ mod tests {
         use crate::tool_registry::Endpoints;
         use clap::Parser;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let cli = Cli::parse_from(["dcu", "--recover", "rollback"]);
@@ -1329,7 +1316,7 @@ mod tests {
         use crate::tool_registry::Endpoints;
         use clap::Parser;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/gradle"))
             .respond_with(
@@ -1413,7 +1400,7 @@ mod tests {
         use crate::tool_registry::Endpoints;
         use clap::Parser;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/node"))
             .respond_with(
@@ -1511,7 +1498,7 @@ mod tests {
         use crate::tool_registry::Endpoints;
         use clap::Parser;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         for (url, body) in [
             (
@@ -1599,7 +1586,7 @@ mod tests {
             vec![dep("actions/checkout", DependencySection::GitHubActions)],
         );
         assert!(
-            resolve_individual_job(&remote, None, None, None, &registry, TargetLevel::Latest)
+            resolve_project(&remote, &registry, TargetLevel::Latest)
                 .await
                 .is_empty()
         );
@@ -1607,24 +1594,24 @@ mod tests {
 
     #[tokio::test]
     async fn missing_sources_and_missing_candidates_are_incomplete_not_current() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let job = job(
             ManifestKind::Gradle,
-            vec![dep("group:artifact", DependencySection::Maven)],
+            vec![
+                dep("group:missing", DependencySection::Maven),
+                dep("group:artifact", DependencySection::Maven),
+            ],
         );
-        let rows = report_rows(&job, &[], &[], None, None, false);
-        assert_eq!(rows[0].status, Status::Failed);
         let batch = vec![(
-            0,
+            1,
             Ok(ResolvedVersion {
                 latest: None,
                 selected: None,
             }),
         )];
-        assert_eq!(
-            report_rows(&job, &batch, &[], None, None, false)[0].status,
-            Status::Unverified
-        );
+        let rows = report_rows(&job, &batch, &[], None, None, false);
+        assert_eq!(rows[0].status, Status::Failed);
+        assert_eq!(rows[1].status, Status::Unverified);
         let registry = ToolRegistry::new();
         let result = resolve_project(&job, &registry, TargetLevel::Latest).await;
         assert!(
@@ -1677,13 +1664,44 @@ mod tests {
         )
     }
 
+    #[test]
+    fn compatible_table_keeps_uncoupled_updates_in_declaration_order() {
+        let job = job(
+            ManifestKind::Gradle,
+            vec![
+                dep("com.android.application", DependencySection::GradlePlugin),
+                dep("example:library", DependencySection::Maven),
+                dep(
+                    "org.jetbrains.kotlin.android",
+                    DependencySection::GradlePlugin,
+                ),
+            ],
+        );
+        let mut plan = compute_updates(
+            &job.deps,
+            &[resolved(0, "3"), resolved(1, "2"), resolved(2, "3")],
+        );
+        let mut suggestions = crate::compatible::Suggestions::default();
+        suggestions.coupled.extend([(0, 0), (0, 2)]);
+        suggestions.updates.insert(
+            job.manifest_ref.path.clone(),
+            compute_updates(&job.deps, &[resolved(2, "2"), resolved(0, "2")]),
+        );
+        apply_compatible(0, &job, &mut plan, &suggestions);
+        assert_eq!(plan.len(), 3);
+        for (update, dep) in plan.iter().zip(&job.deps) {
+            assert_eq!(update.name, dep.name);
+            assert_eq!(update.to, "2");
+        }
+    }
+
     #[tokio::test]
     async fn remote_batch_shares_requests_across_manifests_and_preserves_indices() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
             matchers::{method, path},
         };
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/repos/actions/checkout/tags"))

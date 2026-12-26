@@ -69,6 +69,64 @@ fn json_stdout_is_one_document_and_reports_unsupported_declarations() {
 }
 
 #[test]
+fn verbose_package_counts_exclude_unsupported_pins_and_stay_on_stderr() {
+    let root = TempDir::new().unwrap();
+    for (dir, manifest) in [
+        ("lib", "[package]\nname='shared'\nversion='1.0.1'\n"),
+        (
+            "a",
+            "[dependencies]\nshared={path='../lib', version='1.0.0'}\n",
+        ),
+        (
+            "b",
+            "[dependencies]\nshared={path='../lib', version='1.0.1'}\n",
+        ),
+    ] {
+        let path = root.path().join(dir);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("Cargo.toml"), manifest).unwrap();
+    }
+    std::fs::write(
+        root.path().join("lib/package.json"),
+        r#"{"packageManager":"pnpm@1.0.0+invalidhash"}"#,
+    )
+    .unwrap();
+    let run = |format| {
+        let result = Command::new(env!("CARGO_BIN_EXE_dcu"))
+            .current_dir(root.path())
+            .env_remove("RUST_LOG")
+            .env("NO_COLOR", "1")
+            .args(["-d", "-v", "--fail-on-incomplete", "--format", format])
+            .output()
+            .unwrap();
+        let logs = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{logs}");
+        assert_eq!(
+            logs.matches("resolving package groups").count(),
+            1,
+            "{logs}"
+        );
+        assert!(logs.contains("declarations=2 groups=1"), "{logs}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let rows: serde_json::Value = serde_json::from_str(&run("json")).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0]["status"], "update");
+    assert_eq!(rows[1]["status"], "current");
+    assert_eq!(rows[2]["status"], "unsupported");
+    assert_eq!(rows[2]["name"], "pnpm");
+    let reason = rows[2]["reason"].as_str().unwrap();
+    assert!(reason.contains("unsupported packageManager integrity format"));
+
+    let table = run("table");
+    assert!(!table.contains("declarations="));
+    let (before, after) = table.split_once("package.json").unwrap();
+    assert!(before.contains("No matching dependency declarations."));
+    assert!(after.contains("pnpm [Unsupported]"));
+    assert!(after.contains(reason));
+}
+
+#[test]
 fn local_tool_mode_cannot_be_combined_with_project_mutations() {
     let result = Command::new(env!("CARGO_BIN_EXE_dcu"))
         .args(["--local-tools", "-u"])
@@ -102,7 +160,6 @@ fn filtered_local_mode_needs_no_project_and_emits_json() {
 
 #[test]
 fn recovery_cli_uses_no_registry_and_reports_committed_or_restored_outcome() {
-    use sha2::{Digest, Sha256};
     for (mode, outcome, expected) in [
         ("rollback", "rolled-back", "old\r\n"),
         ("finish", "committed", "new\r\n"),
@@ -117,8 +174,8 @@ fn recovery_cli_uses_no_registry_and_reports_committed_or_restored_outcome() {
         std::fs::write(&stage, "new\r\n").unwrap();
         let journal = serde_json::json!({"schemaVersion":1,"files":[{
             "path":target,"backup":backup,"staged":stage,
-            "original_sha256":format!("{:x}", Sha256::digest(b"old\r\n")),
-            "replacement_sha256":format!("{:x}", Sha256::digest(b"new\r\n"))
+            "original_sha256":"117c5d6a0f57e8e25b4b29cfd7db1d73c3c5e5dbf67fbcb33d218bc295c32d25",
+            "replacement_sha256":"9f5d1ba48d2fd5c3aaa39bad078e9a929f1d292511f8febc308def37c3840ab2"
         }]});
         std::fs::write(&receipt, serde_json::to_vec(&journal).unwrap()).unwrap();
         let run = || {
@@ -290,7 +347,7 @@ fn legacy_is_one_object_and_rejects_multiple_manifests_before_mutations() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(String::from_utf8_lossy(&output.stderr).contains("one effective project manifest"));
     assert!(root.path().join("package-lock.json").exists());
 }

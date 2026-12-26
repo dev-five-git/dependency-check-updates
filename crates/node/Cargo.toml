@@ -25,8 +25,6 @@ tracing.workspace = true
 [dev-dependencies]
 rstest.workspace = true
 wiremock.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-rustls.workspace = true
 tracing-subscriber.workspace = true
 criterion.workspace = true
 
