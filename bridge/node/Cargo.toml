@@ -19,7 +19,7 @@ napi-derive.workspace = true
 dependency-check-updates.workspace = true
 
 [build-dependencies]
-napi-build = "2.4"
+napi-build = "2.8"
 
 [lints]
 workspace = true

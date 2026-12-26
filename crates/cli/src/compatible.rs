@@ -89,19 +89,9 @@ fn add_value(build: &mut Build, path: &std::path::Path, dep: &DependencySpec, in
 }
 
 fn builds(documents: &HashMap<PathBuf, Document>, inputs: &[Input]) -> Vec<Build> {
-    let mut scopes: Vec<_> = documents
-        .keys()
-        .map(|p| compatibility::scope(p, documents))
-        .collect();
-    scopes.sort();
-    scopes.dedup();
-    scopes
+    compatibility::build_scopes(documents)
         .into_iter()
-        .filter_map(|root| {
-            let members: Vec<_> = documents
-                .values()
-                .filter(|d| compatibility::scope(&d.path, documents) == root)
-                .collect();
+        .filter_map(|(root, members)| {
             let mut build = Build::default();
             let mut has_gradle = false;
             let mut coupled = false;

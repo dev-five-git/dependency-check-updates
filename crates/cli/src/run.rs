@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, trace};
 
@@ -340,6 +340,18 @@ pub(crate) async fn execute_at(
     execute_at_with_commit(cli, root, tool_registry, use_color, transaction::commit).await
 }
 
+// Tool and Gradle spans refer to the original bytes. The transaction must
+// compare against that same snapshot if the file changes after discovery.
+fn manifest_text(path: &Path, document: Option<&Document>) -> Result<String, DcuError> {
+    if let Some(document) = document {
+        return Ok(document.text.clone());
+    }
+    std::fs::read_to_string(path).map_err(|source| DcuError::Io {
+        path: path.to_owned(),
+        source,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_at_with_commit<F>(
     cli: &Cli,
@@ -422,10 +434,8 @@ where
     let mut manifest_jobs: Vec<ManifestJob> = Vec::with_capacity(manifests.len());
 
     for manifest_ref in manifests {
-        let text = std::fs::read_to_string(&manifest_ref.path).map_err(|e| DcuError::Io {
-            path: manifest_ref.path.clone(),
-            source: e,
-        })?;
+        let document = documents.get(&manifest_ref.path).cloned();
+        let text = manifest_text(&manifest_ref.path, document.as_ref())?;
         let display_path = manifest_ref
             .path
             .strip_prefix(root)
@@ -435,7 +445,6 @@ where
 
         info!(path = %display_path, kind = %manifest_ref.kind, "processing manifest");
 
-        let document = documents.get(&manifest_ref.path).cloned();
         let handler: Box<dyn ManifestHandler + Send + Sync> = match manifest_ref.kind {
             ManifestKind::PackageJson => Box::new(NodeHandler),
             ManifestKind::CargoToml => Box::new(RustHandler),
@@ -1206,6 +1215,56 @@ mod tests {
     use dependency_check_updates_core::ManifestRef;
     use rstest::rstest;
     use std::path::PathBuf;
+
+    #[test]
+    fn package_manager_spans_and_commit_check_use_the_same_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package.json");
+        let original = r#"{"packageManager":"pnpm@9.0.0","dependencies":{"lib":"1.0.0"}}"#;
+        std::fs::write(&path, original).unwrap();
+        let manifests = Scanner::discover(dir.path(), None, false).unwrap();
+        let documents = project::load(&manifests, dir.path()).unwrap();
+
+        // A second read would now see a different byte offset for the pin.
+        let edited = format!("\n  {original}");
+        std::fs::write(&path, &edited).unwrap();
+        let text = manifest_text(&path, documents.get(&path)).unwrap();
+        assert_eq!(text, original);
+        let replacement = documents[&path]
+            .apply(
+                &text,
+                &[PlannedUpdate {
+                    name: "pnpm".into(),
+                    section: DependencySection::Toolchain,
+                    from: "9.0.0".into(),
+                    to: "9.1.0".into(),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(replacement, original.replace("9.0.0", "9.1.0"));
+        let failure = transaction::commit(
+            dir.path(),
+            vec![transaction::Change {
+                path: path.clone(),
+                original: text.into_bytes(),
+                replacement: replacement.into_bytes(),
+            }],
+        )
+        .unwrap_err();
+        assert!(failure.detail.contains("changed since scanning"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+    }
+
+    #[test]
+    fn uncached_manifest_read_errors_keep_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("Cargo.toml");
+        assert!(matches!(
+            manifest_text(&missing, None),
+            Err(DcuError::Io { path, .. }) if path == missing
+        ));
+    }
 
     #[tokio::test]
     async fn recovery_notices_receipts_from_parent_transactions_and_late_concurrent_writes() {

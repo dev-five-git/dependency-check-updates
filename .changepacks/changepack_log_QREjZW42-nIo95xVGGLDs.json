@@ -1,0 +1,9 @@
+{
+  "changes": {
+    "bridge/node/package.json": "Patch",
+    "bridge/python/pyproject.toml": "Patch",
+    "crates/cli/Cargo.toml": "Patch"
+  },
+  "note": "Speed up scans of workspaces with many manifests, use one consistent snapshot for tool version updates, and restore the default cargo run command. Refresh Rust dependencies.",
+  "date": "2026-12-26T12:29:30.980313100Z"
+}

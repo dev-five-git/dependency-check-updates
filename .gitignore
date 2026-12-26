@@ -17,3 +17,4 @@ tarpaulin-report.html
 .ruff_cache
 .omc
 .omo
+.dcu-lock-*
