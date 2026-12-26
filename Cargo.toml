@@ -14,7 +14,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/dev-five-git/dependency-check-updates"
-homepage = "https://github.com/dev-five-git/dependency-check-updates"
 documentation = "https://github.com/dev-five-git/dependency-check-updates"
 readme = "README.md"
 keywords = ["dependency", "update", "cargo", "npm", "ncu"]

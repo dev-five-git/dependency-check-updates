@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 # NOTE: maturin (as of 1.10.x) mis-resolves `readme.workspace = true` by
 # re-applying the workspace-relative path against this crate's directory,
 # producing `bridge/python/../../../../README.md` which does not exist.
