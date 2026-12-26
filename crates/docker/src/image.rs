@@ -49,12 +49,11 @@ impl<'a> ImageRef<'a> {
         // A `:` only introduces a tag when it sits after the final `/`;
         // otherwise it is a registry port (`localhost:5000/app`).
         let last_slash = before_digest.rfind('/').map_or(0, |i| i + 1);
-        let (name, tag) = match before_digest[last_slash..].find(':') {
-            Some(rel) => {
-                let at = last_slash + rel;
-                (&before_digest[..at], Some(&before_digest[at + 1..]))
-            }
-            None => (before_digest, None),
+        let (name, tag) = if let Some(rel) = before_digest[last_slash..].find(':') {
+            let at = last_slash + rel;
+            (&before_digest[..at], Some(&before_digest[at + 1..]))
+        } else {
+            (before_digest, None)
         };
 
         if name.is_empty() {

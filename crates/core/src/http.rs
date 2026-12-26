@@ -125,6 +125,42 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     #[tokio::test]
+    async fn independent_lookups_keep_input_indices_when_the_first_finishes_last() {
+        let deps = ["slow", "missing"].map(|name| DependencySpec {
+            name: name.into(),
+            current_req: "1.0.0".into(),
+            section: crate::DependencySection::Dependencies,
+            path_version: None,
+        });
+        let completed = tokio::sync::Notify::new();
+        let results = resolve_batch_concurrent(&deps, |dep| async {
+            if dep.name == "missing" {
+                completed.notify_one();
+                return Err(DcuError::RegistryLookup {
+                    package: dep.name.clone(),
+                    detail: "HTTP 404".into(),
+                });
+            }
+            completed.notified().await;
+            Ok(ResolvedVersion {
+                latest: Some("2.0.0".into()),
+                selected: Some("1.0.1".into()),
+            })
+        })
+        .await;
+        let [
+            (0, Ok(found)),
+            (1, Err(DcuError::RegistryLookup { package, detail })),
+        ] = results.as_slice()
+        else {
+            panic!("unexpected lookup order: {results:?}");
+        };
+        assert_eq!(found.selected.as_deref(), Some("1.0.1"));
+        assert_eq!(package, "missing");
+        assert_eq!(detail, "HTTP 404");
+    }
+
+    #[tokio::test]
     async fn checked_requests_preserve_success_and_report_http_and_network_failures() {
         install_default_tls_provider();
         let server = MockServer::start().await;

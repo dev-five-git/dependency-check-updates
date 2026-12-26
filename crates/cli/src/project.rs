@@ -1451,6 +1451,17 @@ unknown = { unsupported = "1.0" }
     }
 
     #[test]
+    fn npm_tool_pin_is_separate_from_node() {
+        let text = "nodejs 22.0.0\nnpm 10.5.1\n";
+        let doc = parse(text, Path::new(".tool-versions")).unwrap();
+        assert_eq!(doc.entries.len(), 2);
+        assert_eq!(doc.entries[0].dep.name, "node");
+        let npm = &doc.entries[1];
+        assert_eq!(npm.dep.name, "npm");
+        assert_eq!(&text[npm.span.clone().unwrap()], "10.5.1");
+    }
+
+    #[test]
     fn package_manager_hashes_escaping_unknown_tools_and_complex_mise_are_preserved() {
         for text in [
             r#"{"packageManager":"bun@1.0.0+sha256.hash"}"#,

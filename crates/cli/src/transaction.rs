@@ -544,14 +544,21 @@ fn copy_windows_dacl(origin: &Path, destination: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn preserve_unix_metadata(origin: &Path, destination: &Path) -> Result<(), String> {
+fn preserve_unix_owner(destination: &Path, uid: u32, gid: u32) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, chown};
-    let source = std::fs::metadata(origin).map_err(|e| e.to_string())?;
     let staged = std::fs::metadata(destination).map_err(|e| e.to_string())?;
-    if source.uid() != staged.uid() || source.gid() != staged.gid() {
-        chown(destination, Some(source.uid()), Some(source.gid()))
+    if uid != staged.uid() || gid != staged.gid() {
+        chown(destination, Some(uid), Some(gid))
             .map_err(|_| "cannot preserve Unix owner/group; update refused")?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn preserve_unix_metadata(origin: &Path, destination: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let source = std::fs::metadata(origin).map_err(|e| e.to_string())?;
+    preserve_unix_owner(destination, source.uid(), source.gid())?;
     let attributes: Vec<_> = xattr::list(origin)
         .map_err(|_| "cannot read extended metadata; update refused")?
         .collect();
@@ -838,23 +845,21 @@ pub(crate) fn commit_with(
                 replace(&mut s.stage, &s.change.path)?;
                 hook(Step::AfterReplace, i, &s.change.path)
             });
-        match result {
-            Ok(()) => s.committed = true,
-            Err(e) => {
-                if attempted {
-                    match std::fs::read(&s.change.path) {
-                        Ok(bytes) if bytes == s.change.replacement => s.committed = true,
-                        Ok(bytes) if bytes == s.change.original => {}
-                        _ => uncertain.push(format!(
-                            "{} has uncertain replacement state",
-                            s.change.path.display()
-                        )),
-                    }
+        if let Err(e) = result {
+            if attempted {
+                match std::fs::read(&s.change.path) {
+                    Ok(bytes) if bytes == s.change.replacement => s.committed = true,
+                    Ok(bytes) if bytes == s.change.original => {}
+                    _ => uncertain.push(format!(
+                        "{} has uncertain replacement state",
+                        s.change.path.display()
+                    )),
                 }
-                failed = Some(format!("cannot replace {}: {e}", s.change.path.display()));
-                break;
             }
+            failed = Some(format!("cannot replace {}: {e}", s.change.path.display()));
+            break;
         }
+        s.committed = true;
     }
     let Some(detail) = failed else {
         if let Err(error) = hook(Step::Finalize, 0, root)
@@ -1594,6 +1599,29 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_error_after_receipt_removal_is_already_committed() {
+        let (dir, changes) = fixture();
+        let marker = marker_path(&changes[0].path).unwrap();
+        let error = commit_with(dir.path(), changes, |step, _, _| {
+            if step == Step::Finalize {
+                std::fs::remove_file(&marker).unwrap();
+                std::fs::create_dir(&marker).unwrap();
+            }
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert!(error.detail.contains("target marker cleanup failed"));
+        assert!(error.committed);
+        assert!(!error.recovery_required);
+        assert!(!error.rolled_back);
+        assert_eq!(
+            std::fs::read(dir.path().join("a.toml")).unwrap(),
+            b"new\r\n"
+        );
+    }
+
+    #[test]
     fn finalization_failures_report_committed_bytes_and_keep_recoverable_evidence() {
         for finish in [false, true] {
             let (dir, changes) = fixture();
@@ -1807,6 +1835,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_must_preserve_the_requested_group_or_refuse_the_update() {
+        use std::os::unix::fs::MetadataExt;
+        let staged = tempfile::NamedTempFile::new().unwrap();
+        let original = staged.as_file().metadata().unwrap();
+        let other_group = original.gid() ^ 1;
+        // A container may have permission to change groups while a user may not.
+        let result = preserve_unix_owner(staged.path(), original.uid(), other_group);
+        let current = staged.as_file().metadata().unwrap();
+        assert_eq!(current.uid(), original.uid());
+        match result {
+            Ok(()) => assert_eq!(current.gid(), other_group),
+            Err(message) => {
+                assert_eq!(message, "cannot preserve Unix owner/group; update refused");
+                assert_eq!(current.gid(), original.gid());
+            }
+        }
     }
 
     #[cfg(unix)]

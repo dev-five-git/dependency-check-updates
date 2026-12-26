@@ -750,6 +750,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn yarn_classic_uses_npm_and_respects_the_target_on_repeated_lookups() {
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        Mock::given(path("/npm/yarn"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dist-tags": {"latest": "1.22.3"},
+                "versions": {"1.21.1": {}, "1.22.3": {}},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            npm: format!("{}/npm", server.uri()),
+            yarn: format!("{}/modern", server.uri()),
+            ..Endpoints::default()
+        });
+        let pin = entry("yarn", "1.21.0", Section::Toolchain);
+        for (target, expected) in [
+            (TargetLevel::Patch, "1.21.1"),
+            (TargetLevel::Latest, "1.22.3"),
+        ] {
+            let answer = registry.resolve(&pin, target).await.unwrap();
+            assert_eq!(answer.latest.as_deref(), Some("1.22.3"));
+            assert_eq!(answer.selected.as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn yarn_object_tags_invalid_metadata_and_rust_patch_index_are_fixed() {
         dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;

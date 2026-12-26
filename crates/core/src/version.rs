@@ -277,23 +277,22 @@ where
                 .any(|(_, dep)| current_req_is_prerelease::<V>(&dep.current_req));
         let request = prepare(group[0].1, stable_latest);
         async move {
-            let package = request.await;
-            group
-                .into_iter()
-                .map(|(index, dep)| {
-                    let result = match &package {
-                        Ok(package) => Ok(package.select(dep, target)),
-                        Err(error) => Err(DcuError::RegistryLookup {
-                            package: dep.name.clone(),
-                            detail: match error {
-                                DcuError::RegistryLookup { detail, .. } => detail.clone(),
-                                other => other.to_string(),
-                            },
-                        }),
-                    };
-                    (index, result)
-                })
-                .collect::<Vec<_>>()
+            let package = request.await.map_err(|error| match error {
+                DcuError::RegistryLookup { detail, .. } => detail,
+                other => other.to_string(),
+            });
+            let mut results = Vec::with_capacity(group.len());
+            for (index, dep) in group {
+                let result = package
+                    .as_ref()
+                    .map(|package| package.select(dep, target))
+                    .map_err(|detail| DcuError::RegistryLookup {
+                        package: dep.name.clone(),
+                        detail: detail.clone(),
+                    });
+                results.push((index, result));
+            }
+            results
         }
     }))
     .await;
@@ -318,6 +317,37 @@ mod tests {
 
     fn parse(s: &str) -> Option<semver::Version> {
         semver::Version::parse(s).ok()
+    }
+
+    #[tokio::test]
+    async fn shared_loader_errors_keep_each_declaration_name_and_cause() {
+        let deps = ["Example_Pkg", "example-pkg"].map(|name| DependencySpec {
+            name: name.into(),
+            current_req: "1.0.0".into(),
+            section: crate::DependencySection::Dependencies,
+            path_version: None,
+        });
+        let cause = || DcuError::NoManifest {
+            path: "missing".into(),
+        };
+        let expected_detail = cause().to_string();
+        let results = resolve_packages::<_, semver::Version, _>(
+            "test",
+            &deps,
+            TargetLevel::Latest,
+            |_| "example-pkg",
+            |_, _| std::future::ready(Err(cause())),
+        )
+        .await;
+
+        assert_eq!(results.len(), deps.len());
+        for (index, result) in results {
+            let Err(DcuError::RegistryLookup { package, detail }) = result else {
+                panic!("expected a registry error for declaration {index}");
+            };
+            assert_eq!(package, deps[index].name);
+            assert_eq!(detail, expected_detail);
+        }
     }
 
     #[tokio::test]

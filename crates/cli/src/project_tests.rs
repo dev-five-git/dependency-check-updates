@@ -863,6 +863,13 @@ async fn package_manager_hashes_use_the_correct_release_bytes() {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         ),
         (
+            "pnpm",
+            "10.12.1",
+            "10.13.1",
+            "sha384",
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+        ),
+        (
             "npm",
             "10.0.0",
             "11.0.0",

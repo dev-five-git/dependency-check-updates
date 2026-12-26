@@ -339,6 +339,18 @@ pub(crate) fn check_with_rules(values: &[(&str, &str)], rules: &Rules) -> String
 mod tests {
     use super::*;
     #[test]
+    fn sdk_33_is_the_last_level_without_an_extra_agp_minimum() {
+        let base = [
+            ("com.android.tools.build:gradle", "8.7.2"),
+            ("gradle", "8.9"),
+            ("jdk", "17"),
+            ("android.compileSdk", "33"),
+            ("android.targetSdk", "32"),
+        ];
+        assert!(check(&base).starts_with("verified:"));
+    }
+
+    #[test]
     fn undocumented_sdk_kotlin_and_jdk_versions_remain_unverified() {
         let base = [
             ("com.android.tools.build:gradle", "8.7.2"),

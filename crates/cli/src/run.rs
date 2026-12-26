@@ -621,11 +621,9 @@ where
                 match tool_registry
                     .sidecars(document, std::slice::from_ref(&update))
                     .await
+                    .map(|patches| extra.extend(patches))
                 {
-                    Ok(patches) => {
-                        extra.extend(patches);
-                        retained.push(update);
-                    }
+                    Ok(()) => retained.push(update),
                     Err(e) => errors.push((update, e.to_string())),
                 }
             }
@@ -783,38 +781,32 @@ where
                         })
                 })
                 .collect();
-            match commit(root, changes) {
-                Ok(()) => {
-                    report.outcome = ApplyOutcome::Committed;
-                    for item in &mut report.items {
-                        if let Item::Project(r) = item {
-                            r.updated = r.to.is_some();
-                        }
+            let committed = if let Err(failure) = commit(root, changes) {
+                report.outcome = if failure.recovery_required {
+                    ApplyOutcome::RecoveryRequired
+                } else if failure.committed {
+                    ApplyOutcome::Committed
+                } else if failure.rolled_back {
+                    ApplyOutcome::RolledBack
+                } else {
+                    ApplyOutcome::Aborted
+                };
+                report.execution_failed = true;
+                report.diagnostics.push(Diagnostic {
+                    code: "apply-failed".into(),
+                    message: failure.detail,
+                    path: None,
+                });
+                failure.committed
+            } else {
+                report.outcome = ApplyOutcome::Committed;
+                true
+            };
+            if committed {
+                for item in &mut report.items {
+                    if let Item::Project(r) = item {
+                        r.updated = r.to.is_some();
                     }
-                }
-                Err(failure) => {
-                    report.outcome = if failure.recovery_required {
-                        ApplyOutcome::RecoveryRequired
-                    } else if failure.committed {
-                        ApplyOutcome::Committed
-                    } else if failure.rolled_back {
-                        ApplyOutcome::RolledBack
-                    } else {
-                        ApplyOutcome::Aborted
-                    };
-                    if failure.committed {
-                        for item in &mut report.items {
-                            if let Item::Project(r) = item {
-                                r.updated = r.to.is_some();
-                            }
-                        }
-                    }
-                    report.execution_failed = true;
-                    report.diagnostics.push(Diagnostic {
-                        code: "apply-failed".into(),
-                        message: failure.detail,
-                        path: None,
-                    });
                 }
             }
         }
@@ -1701,6 +1693,12 @@ mod tests {
             Mock, MockServer, ResponseTemplate,
             matchers::{method, path},
         };
+        // Verify both registries still deduplicate with per-declaration trace logging.
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_test_writer()
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
