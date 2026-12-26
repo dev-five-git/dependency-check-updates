@@ -1,0 +1,7 @@
+{
+  "changes": {
+    "crates/cli/Cargo.toml": "Patch"
+  },
+  "note": "Reduce repeated Gradle parsing, manifest copies and report allocations during dependency checks.",
+  "date": "2026-12-26T13:11:56.254916800Z"
+}

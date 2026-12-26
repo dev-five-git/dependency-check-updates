@@ -59,8 +59,13 @@ pub(crate) struct Document {
     catalog_uses: Vec<(String, Section, bool)>,
 }
 
-fn rx(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("static parser regex")
+// Each literal has its own cache. Dynamic property names are compiled separately.
+macro_rules! rx {
+    ($pattern:literal) => {{
+        static PATTERN: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new($pattern).expect("static parser regex"));
+        &*PATTERN
+    }};
 }
 
 /// Find the end of a quoted region without interpreting Gradle expressions.
@@ -229,8 +234,8 @@ impl Document {
     }
 }
 
-pub(crate) struct ProjectHandler(pub Document);
-impl ManifestHandler for ProjectHandler {
+pub(crate) struct ProjectHandler<'a>(pub &'a Document);
+impl ManifestHandler for ProjectHandler<'_> {
     fn parse(&self, text: &str, path: &Path) -> Result<ParsedManifest, DcuError> {
         let dependencies = if self.0.text == text && self.0.path == path {
             self.0.dependencies()
@@ -251,10 +256,10 @@ impl ManifestHandler for ProjectHandler {
     }
 }
 
-pub(crate) fn parse(text: &str, path: &Path) -> Result<Document, DcuError> {
+pub(crate) fn parse(text: impl Into<String>, path: &Path) -> Result<Document, DcuError> {
     let mut doc = Document {
         path: path.to_owned(),
-        text: text.to_owned(),
+        text: text.into(),
         entries: Vec::new(),
         definitions: Vec::new(),
         references: Vec::new(),
@@ -318,7 +323,7 @@ fn json_depth(text: &str) -> Vec<usize> {
 fn parse_gradle(doc: &mut Document) {
     let clean = uncomment(&doc.text, true);
     let outside = outside_strings(&clean);
-    if rx(r"\bincludeBuild\s*\(|\bapply\s*(?:\(\s*from\s*=|from\s*:)")
+    if rx!(r"\bincludeBuild\s*\(|\bapply\s*(?:\(\s*from\s*=|from\s*:)")
         .find_iter(&clean)
         .any(|m| outside[m.start()])
     {
@@ -326,44 +331,50 @@ fn parse_gradle(doc: &mut Document) {
         doc.context_issues.push(reason.into());
         doc.entry("gradle.build-connection", reason, None, Section::Maven);
     }
-    if rx(r"\b(?:exclusiveContent|includeGroup|excludeGroup|includeModule|excludeModule)\b")
+    if rx!(r"\b(?:exclusiveContent|includeGroup|excludeGroup|includeModule|excludeModule)\b")
         .find_iter(&clean)
         .any(|m| outside[m.start()])
     {
         doc.repositories
             .push("unsupported Gradle repository content filters".into());
     }
-    for c in rx(r"\bmaven\s*\{([^}]*)\}").captures_iter(&clean) {
+    for c in rx!(r"\bmaven\s*\{([^}]*)\}").captures_iter(&clean) {
         if !outside[c.get(0).unwrap().start()] {
             continue;
         }
-        if !rx(r#"\burl\s*(?:=|\()?\s*(?:uri\s*\()?\s*["']([^"']+)["']"#).is_match(&c[1]) {
+        if !rx!(r#"\burl\s*(?:=|\()?\s*(?:uri\s*\()?\s*["']([^"']+)["']"#).is_match(&c[1]) {
             doc.repositories
                 .push("unsupported dynamic Gradle Maven repository URL".into());
         }
     }
-    for c in rx(r"\bmaven\s*\(\s*([A-Za-z_]\w*)").captures_iter(&clean) {
+    for c in rx!(r"\bmaven\s*\(\s*([A-Za-z_]\w*)").captures_iter(&clean) {
         if outside[c.get(0).unwrap().start()] {
             doc.repositories
                 .push("unsupported dynamic Gradle Maven repository URL".into());
         }
     }
-    for c in rx(r#"\b(?:id\s*(?:\(\s*)?|apply\s*\(\s*plugin\s*=\s*|apply\s+plugin\s*:\s*)["'](org\.jetbrains\.kotlin\.android|org\.jetbrains\.kotlin\.multiplatform|kotlin-android)["']([^\r\n]*)"#).captures_iter(&clean) {
+    for c in rx!(r#"\b(?:id\s*(?:\(\s*)?|apply\s*\(\s*plugin\s*=\s*|apply\s+plugin\s*:\s*)["'](org\.jetbrains\.kotlin\.android|org\.jetbrains\.kotlin\.multiplatform|kotlin-android)["']([^\r\n]*)"#).captures_iter(&clean) {
         if outside[c.get(0).unwrap().start()] && !c[2].contains("apply false") {doc.applied_plugins.push(c[1].to_owned());}
     }
     for (method, url) in [
-        ("google", "https://dl.google.com/dl/android/maven2"),
-        ("mavenCentral", "https://repo.maven.apache.org/maven2"),
-        ("gradlePluginPortal", "https://plugins.gradle.org/m2"),
+        (
+            rx!(r"\bgoogle\s*\(\s*\)"),
+            "https://dl.google.com/dl/android/maven2",
+        ),
+        (
+            rx!(r"\bmavenCentral\s*\(\s*\)"),
+            "https://repo.maven.apache.org/maven2",
+        ),
+        (
+            rx!(r"\bgradlePluginPortal\s*\(\s*\)"),
+            "https://plugins.gradle.org/m2",
+        ),
     ] {
-        if rx(&format!(r"\b{method}\s*\(\s*\)"))
-            .find_iter(&clean)
-            .any(|m| outside[m.start()])
-        {
+        if method.find_iter(&clean).any(|m| outside[m.start()]) {
             doc.repositories.push(url.to_owned());
         }
     }
-    for c in rx(r#"\b(?:url\s*(?:=|\()?\s*(?:uri\s*\()?|maven\s*\()\s*["']([^"']+)["']"#)
+    for c in rx!(r#"\b(?:url\s*(?:=|\()?\s*(?:uri\s*\()?|maven\s*\()\s*["']([^"']+)["']"#)
         .captures_iter(&clean)
     {
         if !outside[c.get(0).unwrap().start()] {
@@ -372,7 +383,7 @@ fn parse_gradle(doc: &mut Document) {
         doc.repositories.push(c[1].to_owned());
     }
     for c in
-        rx(r#"(?m)^\s*(?:(?:val|var|def)\s+|ext\.)?([A-Za-z_]\w*)\s*(?::\s*String)?\s*=\s*["']([^"']+)["']\s*;?\s*$"#)
+        rx!(r#"(?m)^\s*(?:(?:val|var|def)\s+|ext\.)?([A-Za-z_]\w*)\s*(?::\s*String)?\s*=\s*["']([^"']+)["']\s*;?\s*$"#)
             .captures_iter(&clean)
     {
         if !outside[c.get(0).unwrap().start()] {
@@ -385,7 +396,7 @@ fn parse_gradle(doc: &mut Document) {
             span: m.range(),
         });
     }
-    for c in rx(r#"(?m)^\s*val\s+([A-Za-z_]\w*)\s*(?::\s*String)?\s+by\s+extra\s*\(\s*["']([^"']+)["']\s*\)\s*;?\s*$"#).captures_iter(&clean) {
+    for c in rx!(r#"(?m)^\s*val\s+([A-Za-z_]\w*)\s*(?::\s*String)?\s+by\s+extra\s*\(\s*["']([^"']+)["']\s*\)\s*;?\s*$"#).captures_iter(&clean) {
         if outside[c.get(0).unwrap().start()] {
             let m = c.get(2).unwrap();
             doc.definitions.push(Definition { key: c[1].to_owned(), value: m.as_str().to_owned(), span: m.range() });
@@ -393,13 +404,13 @@ fn parse_gradle(doc: &mut Document) {
     }
     // Only literal project-property bindings. No environment access, function
     // evaluation, defaults or provider transformations are interpreted.
-    for c in rx(r#"(?m)^\s*(?:val|def)\s+([A-Za-z_]\w*)\s*(?::\s*(?:String|Int))?\s*=\s*(?:providers\.gradleProperty\(\s*["']([^"']+)["']\s*\)\.get\(\)|(?:project\.)?(?:property|findProperty)\(\s*["']([^"']+)["']\s*\))\s*(?:\.toInt\(\)|as\s+String)?\s*;?\s*$"#).captures_iter(&clean) {
+    for c in rx!(r#"(?m)^\s*(?:val|def)\s+([A-Za-z_]\w*)\s*(?::\s*(?:String|Int))?\s*=\s*(?:providers\.gradleProperty\(\s*["']([^"']+)["']\s*\)\.get\(\)|(?:project\.)?(?:property|findProperty)\(\s*["']([^"']+)["']\s*\))\s*(?:\.toInt\(\)|as\s+String)?\s*;?\s*$"#).captures_iter(&clean) {
         if outside[c.get(0).unwrap().start()] {
             let key = c.get(2).or_else(|| c.get(3)).unwrap().as_str();
             doc.property_bindings.push((c[1].to_owned(), key.to_owned()));
         }
     }
-    for c in rx(r#"\b(?:extra|ext)\s*\[\s*["']([^"']+)["']\s*\]\s*=\s*["']([^"']+)["']"#)
+    for c in rx!(r#"\b(?:extra|ext)\s*\[\s*["']([^"']+)["']\s*\]\s*=\s*["']([^"']+)["']"#)
         .captures_iter(&clean)
     {
         if !outside[c.get(0).unwrap().start()] {
@@ -412,7 +423,7 @@ fn parse_gradle(doc: &mut Document) {
             span: m.range(),
         });
     }
-    for c in rx(r"(?m)^\s*(?:val|var|def)\s+([A-Za-z_]\w*)\s*(?::\s*Int)?\s*=\s*([0-9]+)\s*;?\s*$")
+    for c in rx!(r"(?m)^\s*(?:val|var|def)\s+([A-Za-z_]\w*)\s*(?::\s*Int)?\s*=\s*([0-9]+)\s*;?\s*$")
         .captures_iter(&clean)
     {
         if !outside[c.get(0).unwrap().start()] {
@@ -426,14 +437,14 @@ fn parse_gradle(doc: &mut Document) {
         });
     }
     // Literal Maven notation in dependency calls, not arbitrary quoted prose.
-    let mut recognized = Vec::new();
-    for c in rx(r"(?m)\b(?:classpath|\w*[Ii]mplementation|implementation|api|compileOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*(?:\(\s*)?libs\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)?\s*;?\s*$").captures_iter(&clean) {
+    let mut recognized = std::collections::HashSet::new();
+    for c in rx!(r"(?m)\b(?:classpath|\w*[Ii]mplementation|implementation|api|compileOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*(?:\(\s*)?libs\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)?\s*;?\s*$").captures_iter(&clean) {
         if outside[c.get(0).unwrap().start()] {
-            recognized.push(c.get(0).unwrap().start());
+            recognized.insert(c.get(0).unwrap().start());
             doc.catalog_uses.push((c[1].to_owned(), Section::Maven, false));
         }
     }
-    for c in rx(r"\balias\s*\(\s*libs\.plugins\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)([^\r\n]*)")
+    for c in rx!(r"\balias\s*\(\s*libs\.plugins\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)([^\r\n]*)")
         .captures_iter(&clean)
     {
         if outside[c.get(0).unwrap().start()] {
@@ -444,9 +455,9 @@ fn parse_gradle(doc: &mut Document) {
             ));
         }
     }
-    for c in rx(r#"\b(?:classpath|\w*[Ii]mplementation|implementation|api|\w*[Cc]ompileOnly|compileOnly|\w*[Rr]untimeOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*(?:\(\s*)?["']([^"'\r\n]+)["']"#).captures_iter(&clean) {
+    for c in rx!(r#"\b(?:classpath|\w*[Ii]mplementation|implementation|api|\w*[Cc]ompileOnly|compileOnly|\w*[Rr]untimeOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*(?:\(\s*)?["']([^"'\r\n]+)["']"#).captures_iter(&clean) {
         if !outside[c.get(0).unwrap().start()] { continue; }
-        recognized.push(c.get(0).unwrap().start());
+        recognized.insert(c.get(0).unwrap().start());
         let m=c.get(1).unwrap();
         let parts:Vec<_>=m.as_str().split(':').collect();
         if parts.len()!=3 { doc.entry(m.as_str(),m.as_str(),None,Section::Maven); continue; }
@@ -456,11 +467,11 @@ fn parse_gradle(doc: &mut Document) {
         if let Some(key)=reference_key(version) { doc.references.push(Reference{name,key,section:Section::Maven}); }
         else { doc.entry(&name,version,Some(m.end()-version.len()..m.end()),Section::Maven); }
     }
-    for c in rx(r"\b(classpath|\w*[Ii]mplementation|implementation|api|compileOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*\(\s*([^\r\n]+)").captures_iter(&clean) {
+    for c in rx!(r"\b(classpath|\w*[Ii]mplementation|implementation|api|compileOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*\(\s*([^\r\n]+)").captures_iter(&clean) {
         if !outside[c.get(0).unwrap().start()] || recognized.contains(&c.get(0).unwrap().start()) {continue;}
         doc.entry(&format!("gradle.{}",&c[1]),c[2].trim(),None,Section::Maven);
     }
-    for c in rx(r#"\bid\s*(?:\(\s*)?["']([^"']+)["']\s*\)?\s*version\s*(?:\(\s*)?(?:["']([^"']+)["']|([A-Za-z_]\w*))"#).captures_iter(&clean) {
+    for c in rx!(r#"\bid\s*(?:\(\s*)?["']([^"']+)["']\s*\)?\s*version\s*(?:\(\s*)?(?:["']([^"']+)["']|([A-Za-z_]\w*))"#).captures_iter(&clean) {
         if !outside[c.get(0).unwrap().start()] { continue; }
         let tail=clean[c.get(0).unwrap().end()..].trim_start();
         if tail.starts_with('+') {doc.entry(&c[1],"dynamic plugin version",None,Section::GradlePlugin);continue;}
@@ -469,7 +480,7 @@ fn parse_gradle(doc: &mut Document) {
             else {doc.entry(&c[1],m.as_str(),Some(m.range()),Section::GradlePlugin);}
         } else {doc.references.push(Reference{name:c[1].to_owned(),key:c[3].to_owned(),section:Section::GradlePlugin});}
     }
-    for c in rx(r"\b(compileSdkVersion|targetSdkVersion|compileSdk|targetSdk)\b\s*(?:=|\()?\s*([A-Za-z_][\w.]*|[0-9]+)\b([^\r\n]*)").captures_iter(&clean) {
+    for c in rx!(r"\b(compileSdkVersion|targetSdkVersion|compileSdk|targetSdk)\b\s*(?:=|\()?\s*([A-Za-z_][\w.]*|[0-9]+)\b([^\r\n]*)").captures_iter(&clean) {
         if !outside[c.get(0).unwrap().start()] { continue; }
         let m=c.get(2).unwrap(); let name=if c[1].starts_with("compile") {"android.compileSdk"} else {"android.targetSdk"};
         if c[3].trim_start().starts_with(['+', '-', '*', '/','.']) {doc.entry(name,"dynamic SDK expression",None,Section::AndroidSdk);}
@@ -479,7 +490,7 @@ fn parse_gradle(doc: &mut Document) {
     // Track a shared minSdk source as a protected consumer. It has no lookup
     // or update target, so shared-source validation preserves the device range.
     for c in
-        rx(r"\b(?:minSdkVersion|minSdk)\b\s*(?:=|\()?\s*([A-Za-z_]\w*)\b").captures_iter(&clean)
+        rx!(r"\b(?:minSdkVersion|minSdk)\b\s*(?:=|\()?\s*([A-Za-z_]\w*)\b").captures_iter(&clean)
     {
         if outside[c.get(0).unwrap().start()] {
             doc.references.push(Reference {
@@ -496,12 +507,12 @@ fn reference_key(value: &str) -> Option<String> {
         .strip_prefix("${")
         .and_then(|v| v.strip_suffix('}'))
         .or_else(|| value.strip_prefix('$'))?;
-    rx(r"^[A-Za-z_]\w*$").is_match(key).then(|| key.to_owned())
+    rx!(r"^[A-Za-z_]\w*$").is_match(key).then(|| key.to_owned())
 }
 
 fn parse_properties(doc: &mut Document) {
     let clean = uncomment(&doc.text, false);
-    for c in rx(r"(?m)^\s*([\w.]+)\s*[=:]\s*([^\s]+)\s*$").captures_iter(&clean) {
+    for c in rx!(r"(?m)^\s*([\w.]+)\s*[=:]\s*([^\s]+)\s*$").captures_iter(&clean) {
         let m = c.get(2).unwrap();
         doc.definitions.push(Definition {
             key: c[1].to_owned(),
@@ -513,10 +524,10 @@ fn parse_properties(doc: &mut Document) {
 
 fn parse_wrapper(doc: &mut Document) {
     let clean = uncomment(&doc.text, false);
-    if let Some(c)=rx(r"(?m)^\s*distributionUrl\s*=\s*(https(?:\\)?:\/\/(?:services|downloads)\.gradle\.org/distributions/gradle-([^\s/]+)-(bin|all)\.zip)\s*$").captures(&clean) {
+    if let Some(c)=rx!(r"(?m)^\s*distributionUrl\s*=\s*(https(?:\\)?:\/\/(?:services|downloads)\.gradle\.org/distributions/gradle-([^\s/]+)-(bin|all)\.zip)\s*$").captures(&clean) {
         let m=c.get(2).unwrap();doc.entry("gradle",m.as_str(),Some(m.range()),Section::Toolchain);doc.distribution=Some(c[3].to_owned());
     } else if clean.contains("distributionUrl") {doc.entry("gradle","custom distribution URL",None,Section::Toolchain);}
-    if let Some(c) = rx(r"(?m)^\s*distributionSha256Sum\s*=\s*([^\s]+)").captures(&clean) {
+    if let Some(c) = rx!(r"(?m)^\s*distributionSha256Sum\s*=\s*([^\s]+)").captures(&clean) {
         doc.checksum = Some(c.get(1).unwrap().range());
     }
 }
@@ -656,7 +667,6 @@ fn tool_name(name: &str) -> Option<&'static str> {
 #[allow(clippy::too_many_lines)]
 fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
     let filename = doc.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let clean = uncomment(&doc.text, false);
     match filename {
         "package.json" => {
             let json: serde_json::Value = serde_json::from_str(&doc.text)
@@ -668,19 +678,19 @@ fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
             {
                 if matches!(name, "npm" | "pnpm" | "yarn" | "bun") {
                     // Exact JSON key and value; never an unrelated string containing packageManager.
-                    let depth = json_depth(&clean);
-                    let pattern = rx(r#""packageManager"\s*:\s*"([^"\\]*)""#);
+                    let depth = json_depth(&doc.text);
+                    let pattern = rx!(r#""packageManager"\s*:\s*"([^"\\]*)""#);
                     let captures: Vec<_> = pattern
-                        .captures_iter(&clean)
+                        .captures_iter(&doc.text)
                         .filter(|c| depth[c.get(0).unwrap().start()] == 1 && &c[1] == manager)
+                        .map(|c| c.get(1).unwrap().range())
+                        .take(2)
                         .collect();
-                    if captures.len() == 1 {
-                        let c = &captures[0];
-                        let m = c.get(1).unwrap();
+                    if let [span] = captures.as_slice() {
                         let (version, hash) = value
                             .split_once('+')
                             .map_or((value, None), |(v, h)| (v, Some(h)));
-                        let start = m.start() + name.len() + 1;
+                        let start = span.start + name.len() + 1;
                         doc.entry(
                             name,
                             version,
@@ -690,7 +700,7 @@ fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
                         if let Some(hash) = hash {
                             if let Some((algo, _)) = hash.split_once('.') {
                                 doc.entries.last_mut().unwrap().integrity =
-                                    Some((start + version.len() + 1..m.end(), algo.to_owned()));
+                                    Some((start + version.len() + 1..span.end, algo.to_owned()));
                                 if name == "bun" {
                                     doc.entries.last_mut().unwrap().reason=Some("unsupported Bun packageManager integrity semantics; preserved".to_owned());
                                 }
@@ -712,7 +722,8 @@ fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
             }
         }
         ".nvmrc" | ".node-version" | "rust-toolchain" => {
-            if let Some(c) = rx(r"(?m)^\s*([^\s]+)\s*$").captures(&clean) {
+            let clean = uncomment(&doc.text, false);
+            if let Some(c) = rx!(r"(?m)^\s*([^\s]+)\s*$").captures(&clean) {
                 let m = c.get(1).unwrap();
                 doc.entry(
                     if filename == "rust-toolchain" {
@@ -727,7 +738,8 @@ fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
             }
         }
         ".tool-versions" => {
-            for c in rx(r"(?m)^\s*([\w-]+)\s+([^\r\n]+?)\s*$").captures_iter(&clean) {
+            let clean = uncomment(&doc.text, false);
+            for c in rx!(r"(?m)^\s*([\w-]+)\s+([^\r\n]+?)\s*$").captures_iter(&clean) {
                 if let Some(name) = tool_name(&c[1]) {
                     let m = c.get(2).unwrap();
                     doc.entry(name, m.as_str(), Some(m.range()), Section::Toolchain);
@@ -814,7 +826,7 @@ fn read_document(path: &Path, selected: &BTreeSet<PathBuf>) -> Result<Document, 
         path: path.to_owned(),
         source,
     })?;
-    let mut doc = parse(&text, path)?;
+    let mut doc = parse(text, path)?;
     if !selected.contains(path) {
         for entry in &mut doc.entries {
             entry.requested = false;
@@ -830,6 +842,11 @@ fn reference_source(
     key: &str,
 ) -> Option<(PathBuf, Definition)> {
     let doc = documents.get(path)?;
+    let assignment = Regex::new(&format!(
+        r"\b{}\s*(?::\s*\w+)?\s*(?:=|by\b)",
+        regex::escape(key)
+    ))
+    .expect("escaped property name");
     let bindings: Vec<_> = doc
         .property_bindings
         .iter()
@@ -838,13 +855,11 @@ fn reference_source(
     if !bindings.is_empty() {
         let clean = uncomment(&doc.text, true);
         let outside = outside_strings(&clean);
-        let assignments = rx(&format!(
-            r"\b{}\s*(?::\s*\w+)?\s*(?:=|by\b)",
-            regex::escape(key)
-        ))
-        .find_iter(&clean)
-        .filter(|m| outside[m.start()])
-        .count();
+        let assignments = assignment
+            .find_iter(&clean)
+            .filter(|m| outside[m.start()])
+            .take(2)
+            .count();
         if bindings.len() != 1 || assignments != 1 {
             return None;
         }
@@ -887,13 +902,11 @@ fn reference_source(
         let defs: Vec<_> = doc.definitions.iter().filter(|d| d.key == key).collect();
         let clean = uncomment(&doc.text, true);
         let outside = outside_strings(&clean);
-        let assignments = rx(&format!(
-            r"\b{}\s*(?::\s*\w+)?\s*(?:=|by\b)",
-            regex::escape(key)
-        ))
-        .find_iter(&clean)
-        .filter(|m| outside[m.start()])
-        .count();
+        let assignments = assignment
+            .find_iter(&clean)
+            .filter(|m| outside[m.start()])
+            .take(2)
+            .count();
         if defs.len() == 1 && assignments <= 1 {
             return Some((candidate, defs[0].clone()));
         }
@@ -1059,11 +1072,19 @@ pub(crate) fn load_with_discovery(
     for path in catalogs {
         documents.insert(path.clone(), read_document(&path, &selected)?);
     }
-    let snapshot = documents.clone();
-    let mut context_paths: Vec<_> = snapshot.keys().cloned().collect();
+    // Only raw repository declarations and the original entry counts must
+    // survive while we attach inherited repositories and append consumers.
+    let mut declared_repos = HashMap::new();
+    let mut context_paths = Vec::with_capacity(documents.len());
+    for (path, doc) in &mut documents {
+        if !doc.repositories.is_empty() {
+            declared_repos.insert(path.clone(), std::mem::take(&mut doc.repositories));
+        }
+        context_paths.push((path.clone(), doc.entries.len()));
+    }
     context_paths.sort();
-    for path in context_paths {
-        let original = &snapshot[&path];
+    let mut alias_paths = Vec::new();
+    for (path, original_len) in context_paths {
         let mut repos = Vec::new();
         let boundary = build_root(&path, root);
         for parent in path
@@ -1077,8 +1098,8 @@ pub(crate) fn load_with_discovery(
                 "settings.gradle",
                 "settings.gradle.kts",
             ] {
-                if let Some(d) = snapshot.get(&parent.join(name)) {
-                    for r in &d.repositories {
+                if let Some(declared) = declared_repos.get(&parent.join(name)) {
+                    for r in declared {
                         if !repos.contains(r) {
                             repos.push(r.clone());
                         }
@@ -1088,22 +1109,16 @@ pub(crate) fn load_with_discovery(
         }
         // References already added by another consumer retain that consumer's
         // repository context, not the source property's own (possibly empty).
-        for e in documents
-            .get_mut(&path)
-            .unwrap()
-            .entries
-            .iter_mut()
-            .take(original.entries.len())
-        {
+        let doc = documents.get_mut(&path).unwrap();
+        for e in &mut doc.entries[..original_len] {
             e.repositories.clone_from(&repos);
         }
-        documents
-            .get_mut(&path)
-            .unwrap()
-            .repositories
-            .clone_from(&repos);
-        for reference in &original.references {
-            let source = reference_source(&snapshot, &path, root, &reference.key);
+        if !doc.catalog_uses.is_empty() {
+            alias_paths.push(path.clone());
+        }
+        doc.repositories.clone_from(&repos);
+        for reference in std::mem::take(&mut doc.references) {
+            let source = reference_source(&documents, &path, root, &reference.key);
             if let Some((source_path, definition)) = source {
                 let d = documents.get_mut(&source_path).unwrap();
                 d.entry(
@@ -1143,73 +1158,69 @@ pub(crate) fn load_with_discovery(
     // Default `libs` accessors resolve to the nearest ancestor's catalog. Keep
     // inline/version.ref source identity so another alias of the same artifact
     // does not accidentally enter an explicit --manifest update allowlist.
-    let snapshot = documents.clone();
-    let mut alias_paths: Vec<_> = snapshot.keys().collect();
-    alias_paths.sort();
     let mut activated = std::collections::HashSet::new();
+    let mut extra_consumers = Vec::new();
     for path in alias_paths {
-        let original = &snapshot[path];
-        for (accessor, section, applied) in &original.catalog_uses {
-            let catalog = path
-                .ancestors()
-                .skip(1)
-                .take_while(|p| p.starts_with(root))
-                .find_map(|p| snapshot.get(&p.join("gradle/libs.versions.toml")));
-            let alias = catalog.and_then(|d| {
-                d.catalog_aliases
+        let catalog_path = path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(root))
+            .map(|p| p.join("gradle/libs.versions.toml"))
+            .find(|p| documents.contains_key(p));
+        // Only Gradle scripts have catalog uses, so these paths are distinct.
+        let (script, mut catalog) = if let Some(catalog_path) = &catalog_path {
+            let [script, catalog] = documents.get_disjoint_mut([&path, catalog_path]);
+            (script.unwrap(), catalog)
+        } else {
+            (documents.get_mut(&path).unwrap(), None)
+        };
+        for (accessor, section, applied) in std::mem::take(&mut script.catalog_uses) {
+            if let Some(catalog) = catalog.as_deref_mut()
+                && let Some(alias) = catalog
+                    .catalog_aliases
                     .iter()
-                    .find(|a| a.accessor == *accessor && a.section == *section)
-            });
-            if let (Some(catalog), Some(alias)) = (catalog, alias) {
-                let source_selected = selected.contains(&catalog.path);
-                for (index, base) in catalog.entries.iter().enumerate().filter(|(_, e)| {
+                    .find(|a| a.accessor == accessor && a.section == section)
+            {
+                let requested = selected.contains(&path) || selected.contains(&catalog.path);
+                for (index, base) in catalog.entries.iter_mut().enumerate().filter(|(_, e)| {
                     e.dep.name == alias.name
                         && e.dep.section == alias.section
                         && e.span == alias.span
                 }) {
-                    documents
-                        .get_mut(path)
-                        .unwrap()
+                    script
                         .resolved_uses
                         .push((catalog.path.clone(), base.dep.clone()));
-                    let requested = selected.contains(path) || source_selected;
-                    let doc = documents.get_mut(&catalog.path).unwrap();
                     if requested && activated.insert((catalog.path.clone(), index)) {
-                        doc.entries[index].requested = true;
-                        doc.entries[index]
-                            .repositories
-                            .clone_from(&original.repositories);
+                        base.requested = true;
+                        base.repositories.clone_from(&script.repositories);
                     } else {
-                        // Keep every consumer, including non-selected uses of
-                        // the same alias. Its build's repository context matters.
+                        // Append later so another alias only sees original declarations.
                         let mut consumer = base.clone();
                         consumer.requested = requested;
-                        consumer.repositories.clone_from(&original.repositories);
-                        doc.entries.push(consumer);
+                        consumer.repositories.clone_from(&script.repositories);
+                        extra_consumers.push((catalog.path.clone(), consumer));
                     }
                 }
-                if *applied
+                if applied
                     && matches!(
                         alias.name.as_str(),
                         "org.jetbrains.kotlin.android" | "org.jetbrains.kotlin.multiplatform"
                     )
                 {
-                    documents
-                        .get_mut(path)
-                        .unwrap()
-                        .applied_plugins
-                        .push(alias.name.clone());
+                    script.applied_plugins.push(alias.name.clone());
                 }
-            } else if selected.contains(path) {
-                let d = documents.get_mut(path).unwrap();
-                d.entry(
+            } else if selected.contains(&path) {
+                script.entry(
                     &format!("libs.{accessor}"),
                     "unresolved catalog alias",
                     None,
-                    *section,
+                    section,
                 );
             }
         }
+    }
+    for (path, consumer) in extra_consumers {
+        documents.get_mut(&path).unwrap().entries.push(consumer);
     }
     for path in &selected {
         if ManifestKind::from_path(path) != Some(ManifestKind::GradleProperties) {
@@ -1252,6 +1263,9 @@ pub(crate) fn guard_shared_versions(
         let Some(updates) = plans.get_mut(path) else {
             continue;
         };
+        if updates.is_empty() {
+            continue;
+        }
         let mut spans: HashMap<(usize, usize), Consumers> = HashMap::new();
         for e in &doc.entries {
             if let Some(span) = &e.span {
@@ -1322,6 +1336,66 @@ mod tests {
             parse("sharedVersion=1.0\nsharedVersion=2.0\n", &props).unwrap(),
         );
         assert!(reference_source(&docs, &path, root, "pin").is_none());
+    }
+
+    #[test]
+    fn missing_catalog_stays_local_to_the_android_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let android = root.join("android/build.gradle.kts");
+        let package = root.join("web/package.json");
+        std::fs::create_dir(root.join("android")).unwrap();
+        std::fs::create_dir(root.join("web")).unwrap();
+        std::fs::write(&android, "compileSdk = 35\nimplementation(libs.absent)\n").unwrap();
+        std::fs::write(&package, r#"{"packageManager":"npm@10.0.0"}"#).unwrap();
+        let manifests = dependency_check_updates_core::Scanner::scan_deep_checked(root).unwrap();
+        let docs = load_with_discovery(&manifests, root, true).unwrap();
+        let alias = docs[&android]
+            .entries
+            .iter()
+            .find(|e| e.dep.name == "libs.absent")
+            .unwrap();
+        assert!(alias.span.is_none());
+        assert_eq!(alias.dep.current_req, "unresolved catalog alias");
+        let statuses = crate::compatibility::guard(
+            &docs,
+            &mut crate::compatibility::Plans::new(),
+            false,
+            &crate::compatibility_rules::Rules::builtin(),
+        );
+        assert!(statuses[&android].starts_with("unverified:"));
+        assert!(!statuses.contains_key(&package));
+    }
+
+    #[test]
+    fn repeated_catalog_consumers_keep_their_repository_and_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let catalog = root.join("gradle/libs.versions.toml");
+        std::fs::create_dir(root.join("gradle")).unwrap();
+        std::fs::write(&catalog, "[libraries]\nshared = \"g:lib:1.0\"\n").unwrap();
+        for (dir, repo) in [("a", "google"), ("b", "mavenCentral")] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(
+                root.join(dir).join("build.gradle.kts"),
+                format!("repositories {{ {repo}() }}\nimplementation(libs.shared)\nimplementation(libs.shared)\n"),
+            ).unwrap();
+        }
+        let manifests = dependency_check_updates_core::Scanner::scan_deep_checked(root).unwrap();
+        let docs = load_with_discovery(&manifests, root, true).unwrap();
+        let entries = &docs[&catalog].entries;
+        assert_eq!(entries.len(), 4);
+        for (dir, start, url) in [
+            ("a", 0, "https://dl.google.com/dl/android/maven2"),
+            ("b", 2, "https://repo.maven.apache.org/maven2"),
+        ] {
+            let consumer = &docs[&root.join(dir).join("build.gradle.kts")];
+            assert_eq!(consumer.resolved_uses.len(), 2);
+            for entry in &entries[start..start + 2] {
+                assert_eq!(entry.repositories, [url]);
+                assert!(entry.requested);
+            }
+        }
     }
 
     #[test]
@@ -1491,7 +1565,8 @@ unknown = { unsupported = "1.0" }
     #[test]
     fn handler_reparses_a_different_tool_pin() {
         let path = Path::new(".nvmrc");
-        let handler = ProjectHandler(parse("20\n", path).unwrap());
+        let doc = parse("20\n", path).unwrap();
+        let handler = ProjectHandler(&doc);
         let reparsed = handler.parse("22\n", path).unwrap();
         assert_eq!(reparsed.dependencies[0].current_req, "22");
     }
@@ -1507,7 +1582,7 @@ unknown = { unsupported = "1.0" }
             to: "2.0".into(),
             section: Section::Maven,
         };
-        let handler = ProjectHandler(doc.clone());
+        let handler = ProjectHandler(&doc);
         assert!(
             handler
                 .apply_updates(text, std::slice::from_ref(&update))

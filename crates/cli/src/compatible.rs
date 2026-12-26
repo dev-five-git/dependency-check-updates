@@ -294,7 +294,7 @@ fn search(
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn suggest(
-    jobs: &[ManifestJob],
+    jobs: &[ManifestJob<'_>],
     resolved: &[Option<ResolvedBatch>],
     documents: &HashMap<PathBuf, Document>,
     registry: &ToolRegistry,
@@ -497,9 +497,7 @@ mod tests {
             ..Endpoints::default()
         });
         let root = tempfile::tempdir().unwrap();
-        let mut jobs = Vec::new();
-        let mut documents = HashMap::new();
-        for (file, text, kind) in [
+        let fixtures = [
             (
                 "gradle/wrapper/gradle-wrapper.properties",
                 "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.0-bin.zip\n",
@@ -515,10 +513,20 @@ mod tests {
                 "compileSdk = 1\nincludeBuild(dynamicPath)\n",
                 ManifestKind::Gradle,
             ),
-        ] {
+        ];
+        let documents: HashMap<_, _> = fixtures
+            .iter()
+            .map(|&(file, text, _)| {
+                let path = root.path().join(file);
+                let doc = project::parse(text, &path).unwrap();
+                (path, doc)
+            })
+            .collect();
+        let mut no_span;
+        let mut jobs = Vec::new();
+        for (file, text, kind) in fixtures {
             let file_path = root.path().join(file);
-            let doc = project::parse(text, &file_path).unwrap();
-            documents.insert(file_path.clone(), doc.clone());
+            let doc = &documents[&file_path];
             jobs.push(ManifestJob {
                 manifest_ref: ManifestRef {
                     path: file_path,
@@ -527,8 +535,8 @@ mod tests {
                 display_path: file.into(),
                 text: text.into(),
                 deps: doc.dependencies(),
-                handler: Box::new(project::ProjectHandler(doc.clone())),
-                document: Some(doc),
+                handler: Box::new(project::ProjectHandler(doc)),
+                sources: doc.entries.iter().collect(),
             });
         }
         assert!(documents.values().any(|d| !d.context_issues.is_empty()));
@@ -590,7 +598,9 @@ mod tests {
         )
         .await;
         assert!(result.choices.is_empty());
-        jobs[0].document.as_mut().unwrap().entries[0].span = None;
+        no_span = jobs[0].sources[0].clone();
+        no_span.span = None;
+        jobs[0].sources[0] = &no_span;
         let result = suggest(
             &jobs[..1],
             &resolved[..1],

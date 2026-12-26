@@ -529,10 +529,10 @@ mod tests {
                 kind: ManifestKind::PackageJson,
             },
             display_path: String::new(),
-            text: String::new(),
+            text: "".into(),
             handler: Box::new(dependency_check_updates_node::NodeHandler),
             deps: Vec::new(),
-            document: None,
+            sources: Vec::new(),
         };
 
         assert!(targets_for_job(&job, true, true).is_empty());
@@ -559,10 +559,10 @@ mod tests {
                 kind: ManifestKind::PackageJson,
             },
             display_path: "package.json".to_owned(),
-            text: String::new(),
+            text: "".into(),
             handler: Box::new(dependency_check_updates_node::NodeHandler),
             deps: Vec::new(),
-            document: None,
+            sources: Vec::new(),
         };
 
         let targets = targets_for_job(&job, true, true);
