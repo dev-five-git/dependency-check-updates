@@ -2,8 +2,6 @@
 use crate::cli::{Cli, OutputFormat};
 use dependency_check_updates_core::DcuError;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,26 +123,44 @@ pub(crate) struct RunReport {
     pub compatibility_rules: Vec<crate::compatibility_rules::Provenance>,
 }
 
+// Serialize directly from the report instead of duplicating each row and
+// field name in a serde_json::Value tree before formatting.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum JsonOutput<'a> {
+    Items(&'a [Item]),
+    #[serde(rename_all = "camelCase")]
+    Report {
+        schema_version: u8,
+        summary: Summary,
+        items: &'a [Item],
+        diagnostics: &'a [Diagnostic],
+        apply_outcome: &'a ApplyOutcome,
+        compatibility_rules: &'a [crate::compatibility_rules::Provenance],
+    },
+    Legacy(serde_json::Map<String, serde_json::Value>),
+}
+
 impl RunReport {
     pub fn summary(&self) -> Summary {
-        Summary {
+        let mut summary = Summary {
             manifests: self.manifest_count,
             checked: self.items.len(),
-            updates: self
-                .items
-                .iter()
-                .filter(|r| r.status() == Status::Update)
-                .count(),
-            updated: self.items.iter().filter(|r| r.updated()).count(),
-            incomplete: self.items.iter().filter(|r| r.incomplete()).count()
-                + self.diagnostics.len(),
+            incomplete: self.diagnostics.len(),
+            ..Summary::default()
+        };
+        for item in &self.items {
+            summary.updates += usize::from(item.status() == Status::Update);
+            summary.updated += usize::from(item.updated());
+            summary.incomplete += usize::from(item.incomplete());
         }
+        summary
     }
     pub fn has_updates(&self) -> bool {
-        self.summary().updates != 0
+        self.items.iter().any(|r| r.status() == Status::Update)
     }
     pub fn incomplete(&self) -> bool {
-        self.summary().incomplete != 0
+        !self.diagnostics.is_empty() || self.items.iter().any(Item::incomplete)
     }
     pub fn exit_code(&self, cli: &Cli) -> u8 {
         if self.execution_failed {
@@ -156,17 +172,22 @@ impl RunReport {
         }
     }
 
-    pub fn json(&self, format: OutputFormat) -> Result<Value, DcuError> {
+    #[cfg(test)]
+    pub fn json(&self, format: OutputFormat) -> Result<serde_json::Value, DcuError> {
+        Ok(serde_json::to_value(self.json_output(format)?).expect("report items"))
+    }
+
+    pub fn json_output(&self, format: OutputFormat) -> Result<JsonOutput<'_>, DcuError> {
         match format {
-            OutputFormat::Json => Ok(serde_json::to_value(&self.items).expect("report items")),
-            OutputFormat::JsonReport => Ok(serde_json::json!({
-                "schemaVersion": 2,
-                "summary": self.summary(),
-                "items": self.items,
-                "diagnostics": self.diagnostics,
-                "applyOutcome": self.outcome,
-                "compatibilityRules": self.compatibility_rules,
-            })),
+            OutputFormat::Json => Ok(JsonOutput::Items(&self.items)),
+            OutputFormat::JsonReport => Ok(JsonOutput::Report {
+                schema_version: 2,
+                summary: self.summary(),
+                items: &self.items,
+                diagnostics: &self.diagnostics,
+                apply_outcome: &self.outcome,
+                compatibility_rules: &self.compatibility_rules,
+            }),
             OutputFormat::JsonLegacy => {
                 self.validate_legacy()?;
                 let mut updates = serde_json::Map::new();
@@ -183,24 +204,19 @@ impl RunReport {
                         updates.insert(r.name.clone(), to.clone().into());
                     }
                 }
-                Ok(Value::Object(updates))
+                Ok(JsonOutput::Legacy(updates))
             }
             OutputFormat::Table => unreachable!("table is not JSON"),
         }
     }
 
     pub fn validate_legacy(&self) -> Result<(), DcuError> {
-        let manifests: BTreeSet<_> = self
-            .items
-            .iter()
-            .filter_map(|r| match r {
-                Item::Project(r) => Some(&r.manifest),
-                Item::Local(_) => None,
-            })
-            .collect();
+        let mut manifest = None;
         if self.manifest_count > 1
-            || manifests.len() > 1
-            || self.items.iter().any(|r| matches!(r, Item::Local(_)))
+            || self.items.iter().any(|item| match item {
+                Item::Project(row) => *manifest.get_or_insert(&row.manifest) != &row.manifest,
+                Item::Local(_) => true,
+            })
         {
             return Err(crate::project::error(
                 "json-legacy",
@@ -213,7 +229,7 @@ impl RunReport {
     pub fn print_json(&self, format: OutputFormat) -> Result<(), DcuError> {
         println!(
             "{}",
-            serde_json::to_string_pretty(&self.json(format)?).expect("JSON report")
+            serde_json::to_string_pretty(&self.json_output(format)?).expect("JSON report")
         );
         if format != OutputFormat::JsonReport {
             for d in &self.diagnostics {
@@ -242,6 +258,8 @@ impl RunReport {
 mod tests {
     use super::*;
     use clap::Parser;
+    use serde_json::Value;
+    use std::collections::BTreeSet;
 
     #[test]
     fn exit_policy_preserves_defaults_and_prioritizes_incomplete() {
@@ -412,6 +430,23 @@ mod tests {
         ] {
             report.outcome = outcome;
             let json = report.json(OutputFormat::JsonReport).unwrap();
+            let previous = serde_json::json!({
+                "schemaVersion": 2,
+                "summary": report.summary(),
+                "items": report.items,
+                "diagnostics": report.diagnostics,
+                "applyOutcome": report.outcome,
+                "compatibilityRules": report.compatibility_rules,
+            });
+            assert_eq!(
+                serde_json::to_string_pretty(
+                    &report.json_output(OutputFormat::JsonReport).unwrap()
+                )
+                .unwrap(),
+                serde_json::to_string_pretty(&previous).unwrap(),
+            );
+            assert_eq!(json["summary"]["updates"], 2);
+            assert_eq!(json["summary"]["incomplete"], 11);
             contract_fields(&schema, &schema, &json);
             contract_fields(&schema, &schema["$defs"]["summary"], &json["summary"]);
             for p in json["compatibilityRules"].as_array().unwrap() {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, trace};
@@ -208,10 +209,10 @@ fn docker_registry(endpoint: Option<&str>) -> DockerRegistry {
 
 /// A batch borrows declarations across files. Keep their coordinates so
 /// interleaved toolchain and library results return to the right rows.
-fn package_specs(
-    jobs: &[ManifestJob],
+fn package_specs<'a>(
+    jobs: &'a [ManifestJob<'_>],
     kind: ManifestKind,
-) -> (Vec<(usize, usize)>, Vec<&DependencySpec>) {
+) -> (Vec<(usize, usize)>, Vec<&'a DependencySpec>) {
     jobs.iter()
         .enumerate()
         .filter(|(_, job)| {
@@ -342,14 +343,19 @@ pub(crate) async fn execute_at(
 
 // Tool and Gradle spans refer to the original bytes. The transaction must
 // compare against that same snapshot if the file changes after discovery.
-fn manifest_text(path: &Path, document: Option<&Document>) -> Result<String, DcuError> {
+fn manifest_text<'a>(
+    path: &Path,
+    document: Option<&'a Document>,
+) -> Result<Cow<'a, str>, DcuError> {
     if let Some(document) = document {
-        return Ok(document.text.clone());
+        return Ok(Cow::Borrowed(&document.text));
     }
-    std::fs::read_to_string(path).map_err(|source| DcuError::Io {
-        path: path.to_owned(),
-        source,
-    })
+    std::fs::read_to_string(path)
+        .map(Cow::Owned)
+        .map_err(|source| DcuError::Io {
+            path: path.to_owned(),
+            source,
+        })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -414,17 +420,24 @@ where
     let mut manifests = Scanner::discover(root, cli.manifest.as_deref(), cli.deep)?;
     let documents =
         project::load_with_discovery(&manifests, root, cli.deep && cli.manifest.is_none())?;
+    // Discovery already sorts paths. Only context expansion can add new files.
+    let mut additional = Vec::new();
     for document in documents.values() {
         if document.entries.iter().any(|e| e.requested)
-            && !manifests.iter().any(|m| m.path == document.path)
+            && manifests
+                .binary_search_by(|m| m.path.cmp(&document.path))
+                .is_err()
         {
-            manifests.push(dependency_check_updates_core::ManifestRef {
+            additional.push(dependency_check_updates_core::ManifestRef {
                 path: document.path.clone(),
                 kind: ManifestKind::from_path(&document.path).expect("recognized context"),
             });
         }
     }
-    manifests.sort_by(|a, b| a.path.cmp(&b.path));
+    if !additional.is_empty() {
+        manifests.extend(additional);
+        manifests.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     info!(count = manifests.len(), "discovered manifests");
     for m in &manifests {
         debug!(path = %m.path.display(), kind = %m.kind, "found manifest");
@@ -434,8 +447,8 @@ where
     let mut manifest_jobs: Vec<ManifestJob> = Vec::with_capacity(manifests.len());
 
     for manifest_ref in manifests {
-        let document = documents.get(&manifest_ref.path).cloned();
-        let text = manifest_text(&manifest_ref.path, document.as_ref())?;
+        let document = documents.get(&manifest_ref.path);
+        let text = manifest_text(&manifest_ref.path, document)?;
         let display_path = manifest_ref
             .path
             .strip_prefix(root)
@@ -456,9 +469,9 @@ where
             | ManifestKind::GradleCatalog
             | ManifestKind::GradleProperties
             | ManifestKind::GradleWrapper
-            | ManifestKind::ToolVersions => Box::new(ProjectHandler(
-                document.as_ref().expect("project document").clone(),
-            )),
+            | ManifestKind::ToolVersions => {
+                Box::new(ProjectHandler(document.expect("project document")))
+            }
         };
 
         let mut parsed = handler.parse(&text, &manifest_ref.path)?;
@@ -482,13 +495,14 @@ where
             );
         }
 
+        let sources = document.map_or_else(Vec::new, |doc| project_sources(doc, &deps));
         manifest_jobs.push(ManifestJob {
             manifest_ref,
             display_path,
             text,
             handler,
             deps,
-            document,
+            sources,
         });
     }
 
@@ -622,8 +636,12 @@ where
     let mut sidecar_errors = std::collections::HashMap::new();
     for job in &manifest_jobs {
         let updates = plans.get_mut(&job.manifest_ref.path).expect("job plan");
-        if let Some(document) = &job.document {
-            let mut retained = Vec::new();
+        if let Some(document) = documents.get(&job.manifest_ref.path)
+            && !updates.is_empty()
+            && (document.checksum.is_some()
+                || document.entries.iter().any(|e| e.integrity.is_some()))
+        {
+            let mut retained = Vec::with_capacity(updates.len());
             let mut extra = Vec::new();
             let mut errors = Vec::new();
             for update in updates.drain(..) {
@@ -638,25 +656,31 @@ where
             }
             *updates = retained;
             sidecars.insert(job.manifest_ref.path.clone(), extra);
-            sidecar_errors.insert(job.manifest_ref.path.clone(), errors);
+            if !errors.is_empty() {
+                sidecar_errors.insert(job.manifest_ref.path.clone(), errors);
+            }
         }
     }
-    // Check the actual retained combination after failed checksum/hash lookups.
-    validate_plans(
-        &documents,
-        &mut plans,
-        &mut compatibility,
-        &mut preparation_errors,
-        cli.strict_compatibility,
-        &rules,
-    );
+    // Only a failed checksum/hash lookup can have changed the validated plans.
+    if !sidecar_errors.is_empty() {
+        validate_plans(
+            &documents,
+            &mut plans,
+            &mut compatibility,
+            &mut preparation_errors,
+            cli.strict_compatibility,
+            &rules,
+        );
+    }
     let mut prepared = std::collections::HashMap::new();
     for job in &manifest_jobs {
         let updates = &plans[&job.manifest_ref.path];
         if updates.is_empty() {
             continue;
         }
-        let text = if let Some(document) = &job.document {
+        let text = if let Some(document) = documents.get(&job.manifest_ref.path)
+            && updates.iter().any(|u| project_section(u.section))
+        {
             let extra = sidecars
                 .remove(&job.manifest_ref.path)
                 .unwrap_or_default()
@@ -677,12 +701,9 @@ where
                         })
                 })
                 .collect();
-            let project_updates: Vec<_> = updates
-                .iter()
-                .filter(|u| project_section(u.section))
-                .cloned()
-                .collect();
-            let text = document.apply(&job.text, &project_updates, extra)?;
+            // The document only holds project entries. Ordinary package updates
+            // cannot match their section and are handled by the node patcher.
+            let text = document.apply(&job.text, updates, extra)?;
             let ordinary: Vec<_> = updates
                 .iter()
                 .filter(|u| !project_section(u.section))
@@ -763,7 +784,7 @@ where
     // Validate output representability before any writes, including conflicting
     // versions of a repeated name in legacy's flat update-only object.
     if cli.format == OutputFormat::JsonLegacy {
-        report.json(cli.format)?;
+        report.json_output(cli.format)?;
     }
     if cli.upgrade {
         if report
@@ -782,11 +803,11 @@ where
                 .iter()
                 .filter_map(|job| {
                     prepared
-                        .get(&job.manifest_ref.path)
+                        .remove(&job.manifest_ref.path)
                         .map(|text| transaction::Change {
                             path: job.manifest_ref.path.clone(),
                             original: job.text.as_bytes().to_vec(),
-                            replacement: text.as_bytes().to_vec(),
+                            replacement: text.into_bytes(),
                         })
                 })
                 .collect();
@@ -1060,7 +1081,7 @@ fn validate_plans(
 }
 
 async fn resolve_project(
-    job: &ManifestJob,
+    job: &ManifestJob<'_>,
     registry: &ToolRegistry,
     target: TargetLevel,
 ) -> ResolvedBatch {
@@ -1079,21 +1100,28 @@ async fn resolve_project(
     futures_util::future::join_all(futures).await
 }
 
-pub(crate) fn source_entry(job: &ManifestJob, index: usize) -> Option<&project::Entry> {
-    let document = job.document.as_ref()?;
-    let dep = &job.deps[index];
-    if !project_section(dep.section) {
-        return None;
-    }
-    let same = |d: &DependencySpec| {
-        d.name == dep.name && d.current_req == dep.current_req && d.section == dep.section
-    };
-    let ordinal = job.deps[..index].iter().filter(|d| same(d)).count();
-    document
-        .entries
-        .iter()
-        .filter(|e| e.requested && same(&e.dep))
-        .nth(ordinal)
+// Project declarations follow ordinary dependencies (package.json can have both).
+// Filtering only removes entries, so one forward scan preserves the identity of
+// repeated pins, even when they have different repositories or diagnostics.
+fn project_sources<'a>(document: &'a Document, deps: &[DependencySpec]) -> Vec<&'a project::Entry> {
+    let mut requested = document.entries.iter().filter(|e| e.requested);
+    deps.iter()
+        .filter(|d| project_section(d.section))
+        .map(|dep| {
+            requested
+                .find(|e| {
+                    e.dep.name == dep.name
+                        && e.dep.current_req == dep.current_req
+                        && e.dep.section == dep.section
+                })
+                .expect("project dependencies come from requested entries")
+        })
+        .collect()
+}
+
+pub(crate) fn source_entry<'a>(job: &ManifestJob<'a>, index: usize) -> Option<&'a project::Entry> {
+    let first_project = job.deps.len() - job.sources.len();
+    job.sources.get(index.checked_sub(first_project)?).copied()
 }
 
 pub(crate) fn report_rows(
@@ -1200,13 +1228,13 @@ pub(crate) fn report_rows(
 }
 
 /// Intermediate state for processing a single manifest.
-pub(crate) struct ManifestJob {
+pub(crate) struct ManifestJob<'a> {
     pub(crate) manifest_ref: dependency_check_updates_core::ManifestRef,
     pub(crate) display_path: String,
-    pub(crate) text: String,
-    pub(crate) handler: Box<dyn ManifestHandler + Send + Sync>,
+    pub(crate) text: Cow<'a, str>,
+    pub(crate) handler: Box<dyn ManifestHandler + Send + Sync + 'a>,
     pub(crate) deps: Vec<DependencySpec>,
-    pub(crate) document: Option<Document>,
+    pub(crate) sources: Vec<&'a project::Entry>,
 }
 
 #[cfg(test)]
@@ -1229,6 +1257,7 @@ mod tests {
         let edited = format!("\n  {original}");
         std::fs::write(&path, &edited).unwrap();
         let text = manifest_text(&path, documents.get(&path)).unwrap();
+        assert!(matches!(text, Cow::Borrowed(_)));
         assert_eq!(text, original);
         let replacement = documents[&path]
             .apply(
@@ -1247,13 +1276,42 @@ mod tests {
             dir.path(),
             vec![transaction::Change {
                 path: path.clone(),
-                original: text.into_bytes(),
+                original: text.into_owned().into_bytes(),
                 replacement: replacement.into_bytes(),
             }],
         )
         .unwrap_err();
         assert!(failure.detail.contains("changed since scanning"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+    }
+
+    #[test]
+    fn filtered_sources_preserve_repeated_pins_after_ordinary_dependencies() {
+        let path = Path::new(".tool-versions");
+        let mut document = project::parse("node 20\njava 17\nnode 20\nnode 20\n", path).unwrap();
+        document.entries[0].requested = false;
+        let mut deps = vec![dep("node", DependencySection::Dependencies)];
+        deps.extend(document.dependencies());
+        let deps = filter_deps(deps, &["node".into()], &[]);
+        let sources = project_sources(&document, &deps);
+        let job = ManifestJob {
+            manifest_ref: ManifestRef {
+                path: path.into(),
+                kind: ManifestKind::ToolVersions,
+            },
+            display_path: ".tool-versions".into(),
+            text: document.text.as_str().into(),
+            handler: Box::new(ProjectHandler(&document)),
+            deps,
+            sources,
+        };
+        assert!(source_entry(&job, 0).is_none());
+        for i in 1..=2 {
+            assert_eq!(
+                source_entry(&job, i).unwrap().span,
+                document.entries[i + 1].span
+            );
+        }
     }
 
     #[test]
@@ -1691,17 +1749,17 @@ mod tests {
         }
     }
 
-    fn job(kind: ManifestKind, deps: Vec<DependencySpec>) -> ManifestJob {
+    fn job(kind: ManifestKind, deps: Vec<DependencySpec>) -> ManifestJob<'static> {
         ManifestJob {
             manifest_ref: ManifestRef {
                 path: PathBuf::from("manifest"),
                 kind,
             },
             display_path: "manifest".to_owned(),
-            text: String::new(),
+            text: "".into(),
             handler: Box::new(NodeHandler),
             deps,
-            document: None,
+            sources: Vec::new(),
         }
     }
 

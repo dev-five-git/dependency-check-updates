@@ -812,10 +812,10 @@ fn json_reports_failed_and_unsupported_without_claiming_current() {
             kind: ManifestKind::Gradle,
         },
         display_path: "build.gradle.kts".into(),
-        text: document.text.clone(),
-        handler: Box::new(project::ProjectHandler(document.clone())),
+        text: document.text.as_str().into(),
+        handler: Box::new(project::ProjectHandler(&document)),
         deps: document.dependencies(),
-        document: Some(document),
+        sources: document.entries.iter().collect(),
     };
     let rows = report_rows(
         &job,
@@ -1725,7 +1725,7 @@ fn ordinary_npm_tool_names_do_not_gain_tool_compatibility() {
         text: text.into(),
         handler: Box::new(handler),
         deps,
-        document: None,
+        sources: Vec::new(),
     };
     let resolved = vec![
         (

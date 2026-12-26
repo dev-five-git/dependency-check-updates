@@ -79,6 +79,15 @@ pub(crate) fn guard(
     rules: &Rules,
 ) -> HashMap<PathBuf, String> {
     let mut statuses = HashMap::new();
+    // Computing build scopes probes every ancestor of every file. An ordinary
+    // package or a standalone JDK pin cannot create a coupled Android build.
+    let coupled_pin = |dep: &DependencySpec| dep.name != "jdk" && related(&dep.name);
+    if !documents.values().any(|d| {
+        d.entries.iter().any(|e| coupled_pin(&e.dep))
+            || d.resolved_uses.iter().any(|(_, dep)| coupled_pin(dep))
+    }) {
+        return statuses;
+    }
     for (root, members) in build_scopes(documents) {
         let mut values = Vec::new();
         for d in &members {
