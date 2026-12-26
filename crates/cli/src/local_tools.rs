@@ -4,7 +4,7 @@ use crate::project::Entry;
 use crate::report::{Item, LocalRow, RunReport, Status};
 use crate::tool_registry::ToolRegistry;
 use dependency_check_updates_core::{
-    DcuError, DependencySection, DependencySpec, pad_to_three_segments,
+    DcuError, DependencySection, DependencySpec, TargetLevel, pad_to_three_segments,
 };
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -66,7 +66,52 @@ pub(crate) async fn run(cli: &Cli, registry: &ToolRegistry) -> Result<RunReport,
     run_with_probe(cli, registry, probe).await
 }
 
-#[allow(clippy::too_many_lines)]
+async fn resolve_installed(
+    row: LocalRow,
+    version: String,
+    registry: &ToolRegistry,
+    target: TargetLevel,
+) -> LocalRow {
+    let entry = Entry {
+        requested: true,
+        dep: DependencySpec {
+            name: row.name.clone(),
+            current_req: version,
+            section: DependencySection::Toolchain,
+            path_version: None,
+        },
+        span: None,
+        reason: None,
+        repositories: Vec::new(),
+        integrity: None,
+    };
+    let resolved = registry.resolve(&entry, target).await;
+    let version = entry.dep.current_req;
+    match resolved {
+        Ok(r) => LocalRow {
+            status: version_status(&version, r.selected.as_deref()),
+            installed: Some(version),
+            latest: r.latest,
+            selected: r.selected,
+            ..row
+        },
+        Err(e) => LocalRow {
+            installed: Some(version),
+            reason: Some(e.to_string()),
+            ..row
+        },
+    }
+}
+
+fn version_status(installed: &str, selected: Option<&str>) -> Status {
+    let parse = |version: &str| semver::Version::parse(&pad_to_three_segments(version)).ok();
+    match selected.and_then(parse).zip(parse(installed)) {
+        Some((candidate, current)) if candidate > current => Status::Update,
+        Some(_) => Status::Current,
+        None => Status::Unverified,
+    }
+}
+
 async fn run_with_probe<F>(
     cli: &Cli,
     registry: &ToolRegistry,
@@ -119,67 +164,29 @@ where
         })
         .await
         .map_err(|e| crate::project::error(name, e.to_string()))?;
-        let mut row = LocalRow {
+        let row = LocalRow {
             name: name.into(),
             scope: "local".into(),
             installed: None,
             latest: None,
             selected: None,
-            status: Status::Missing,
+            status: Status::Failed,
             reason: None,
             update_command: guide.into(),
             updated: false,
         };
-        match installed {
-            Ok(version) => {
-                row.installed = Some(version.clone());
-                let entry = Entry {
-                    requested: true,
-                    dep: DependencySpec {
-                        name: name.into(),
-                        current_req: version.clone(),
-                        section: DependencySection::Toolchain,
-                        path_version: None,
-                    },
-                    span: None,
-                    reason: None,
-                    repositories: Vec::new(),
-                    integrity: None,
-                };
-                match registry.resolve(&entry, cli.target).await {
-                    Ok(r) => {
-                        let cmp = r
-                            .selected
-                            .as_ref()
-                            .and_then(|v| semver::Version::parse(&pad_to_three_segments(v)).ok())
-                            .zip(semver::Version::parse(&pad_to_three_segments(&version)).ok());
-                        let newer = cmp
-                            .as_ref()
-                            .is_some_and(|(latest, current)| latest > current);
-                        row.latest = r.latest;
-                        row.selected = r.selected;
-                        row.status = if newer {
-                            Status::Update
-                        } else if cmp.is_some() {
-                            Status::Current
-                        } else {
-                            Status::Unverified
-                        };
-                    }
-                    Err(e) => {
-                        row.status = Status::Failed;
-                        row.reason = Some(e.to_string());
-                    }
-                }
-            }
-            Err(e) => {
-                if e != "not installed" {
-                    row.status = Status::Failed;
-                }
-                row.reason = Some(e);
-            }
-        }
-        rows.push(row);
+        rows.push(match installed {
+            Ok(version) => resolve_installed(row, version, registry, cli.target).await,
+            Err(reason) => LocalRow {
+                status: if reason == "not installed" {
+                    Status::Missing
+                } else {
+                    Status::Failed
+                },
+                reason: Some(reason),
+                ..row
+            },
+        });
     }
     let report = RunReport {
         items: rows.into_iter().map(Item::Local).collect(),
@@ -210,10 +217,24 @@ mod tests {
     use clap::Parser;
 
     #[tokio::test]
+    async fn probe_worker_failure_identifies_the_tool() {
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let cli = Cli::parse_from(["dcu", "--local-tools", "node"]);
+        let error = run_with_probe(&cli, &ToolRegistry::new(), |_, _| panic!("probe failed"))
+            .await
+            .unwrap_err();
+        let DcuError::RegistryLookup { package, detail } = error else {
+            panic!("expected a tool-specific error")
+        };
+        assert_eq!(package, "node");
+        assert!(detail.contains("probe failed"), "{detail}");
+    }
+
+    #[tokio::test]
     async fn local_reports_use_fixed_metadata_and_never_confuse_missing_failed_and_current() {
         use crate::tool_registry::Endpoints;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/node"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
@@ -278,6 +299,8 @@ mod tests {
             panic!("expected local item")
         };
         assert_eq!(row.status, Status::Failed);
+        assert_eq!(row.installed.as_deref(), Some("20.0.0"));
+        assert!(row.selected.is_none());
         assert!(row.reason.as_ref().unwrap().contains("404"));
     }
     #[test]

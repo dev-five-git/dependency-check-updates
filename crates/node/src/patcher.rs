@@ -475,8 +475,8 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
 
-        // The diff should be exactly the version string bytes
-        assert!(!diff_bytes.is_empty());
+        // Only the major and minor digits change in ^17.0.0 → ^18.2.0.
+        assert_eq!(diff_bytes.len(), 2);
         // All changed bytes should be within the patch range
         for &pos in &diff_bytes {
             assert!(pos >= locations[0].value_start && pos < locations[0].value_end);

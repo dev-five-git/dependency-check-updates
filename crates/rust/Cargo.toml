@@ -17,7 +17,6 @@ dependency-check-updates-core.workspace = true
 toml_edit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-reqwest.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 semver.workspace = true
 tracing.workspace = true
@@ -25,10 +24,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
-serde_json.workspace = true
 wiremock.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-rustls.workspace = true
 tracing-subscriber.workspace = true
 tempfile.workspace = true
 

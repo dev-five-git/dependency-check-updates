@@ -125,7 +125,7 @@ async fn metadata(server: &MockServer, p: &str, body: &str) {
         .await;
 }
 async fn registry() -> (MockServer, ToolRegistry) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    dependency_check_updates_core::http::install_default_tls_provider();
     let server = MockServer::start().await;
     for (p, versions) in [
         (
@@ -863,6 +863,13 @@ async fn package_manager_hashes_use_the_correct_release_bytes() {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         ),
         (
+            "pnpm",
+            "10.12.1",
+            "10.13.1",
+            "sha384",
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+        ),
+        (
             "npm",
             "10.0.0",
             "11.0.0",
@@ -1310,6 +1317,148 @@ async fn shared_ancestor_source_expands_consumers_without_parsing_unrelated_cata
     assert_eq!(read(tmp.path(), "gradle.properties"), properties);
 }
 
+/// Run with `cargo test --release -p dependency-check-updates --lib workspace_lookup_cost -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "local registry timing and request counts"]
+async fn workspace_lookup_cost() {
+    dependency_check_updates_core::http::install_default_tls_provider();
+    for (files, packages, patches) in [(64, 16, 300), (4, 540, 2)] {
+        let server = MockServer::start().await;
+        let mut versions = serde_json::Map::new();
+        for major in 1..=2 {
+            for patch in 0..patches {
+                versions.insert(
+                    format!("{major}.0.{patch}"),
+                    serde_json::json!({"dist":{"integrity":"x".repeat(128)}}),
+                );
+            }
+        }
+        Mock::given(path_regex("^/lib[0-9]+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dist-tags":{"latest":format!("2.0.{}", patches - 1)}, "versions":versions
+            })))
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            npm: server.uri(),
+            ..Endpoints::default()
+        });
+        let tmp = TempDir::new().unwrap();
+        for file in 0..files {
+            let deps: serde_json::Map<_, _> = (0..packages)
+                .map(|i| (format!("lib{i}"), format!("^{}.0.0", file % 2 + 1).into()))
+                .collect();
+            write(
+                tmp.path(),
+                &format!("app{file:02}/package.json"),
+                &serde_json::json!({"dependencies":deps}).to_string(),
+            );
+        }
+        let cli = Cli::parse_from(["dcu", "-d", "-t", "patch", "--format", "json"]);
+        let mut requests = 0;
+        for run in 0..6 {
+            let start = std::time::Instant::now();
+            let report = execute_at(&cli, tmp.path(), &registry, false)
+                .await
+                .unwrap();
+            let elapsed = start.elapsed();
+            let total = server.received_requests().await.unwrap().len();
+            eprintln!(
+                "lookup files={files} packages={packages} run={run} GETs={} elapsed={elapsed:?}",
+                total - requests
+            );
+            assert_eq!(total - requests, packages);
+            requests = total;
+            assert_eq!(report.summary().updates, files * packages);
+            assert!(!report.incomplete());
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_batches_preserve_manifest_order_sections_and_failures() {
+    dependency_check_updates_core::http::install_default_tls_provider();
+    let server = MockServer::start().await;
+    for (url, response) in [
+        ("/npm/pnpm", ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(20))
+            .set_body_json(serde_json::json!({"dist-tags":{"latest":"2.0.3"},"versions":{"1.0.2":{},"2.0.3":{}}}))),
+        ("/npm/missing", ResponseTemplate::new(503)),
+        ("/crates/pnpm/versions", ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"versions":[{"num":"1.0.4","yanked":false}]}))),
+        ("/pnpm/json", ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"info":{"version":"1.0.5"},"releases":{"1.0.5":[{}]}}))),
+    ] {
+        Mock::given(path(url)).respond_with(response).expect(1).mount(&server).await;
+    }
+    let registry = ToolRegistry::with_endpoints(Endpoints {
+        npm: format!("{}/npm", server.uri()),
+        crates_io: server.uri(),
+        pypi: server.uri(),
+        ..Endpoints::default()
+    });
+    let tmp = TempDir::new().unwrap();
+    write(
+        tmp.path(),
+        "b/package.json",
+        r#"{"dependencies":{"missing":"2.0.0"},"devDependencies":{"pnpm":"^2.0.0"}}"#,
+    );
+    write(
+        tmp.path(),
+        "a/package.json",
+        r#"{"packageManager":"pnpm@2.0.0","dependencies":{"pnpm":"^1.0.0","missing":"1.0.0"}}"#,
+    );
+    write(tmp.path(), "a/Cargo.toml", "[dependencies]\npnpm='1.0.0'\n");
+    write(
+        tmp.path(),
+        "b/pyproject.toml",
+        "[project]\ndependencies=['pnpm>=1.0.0']\n",
+    );
+    let cli = Cli::parse_from([
+        "dcu",
+        "-d",
+        "-t",
+        "patch",
+        "--format",
+        "json-report",
+        "--fail-on-incomplete",
+    ]);
+    let report = execute_at(&cli, tmp.path(), &registry, false)
+        .await
+        .unwrap();
+    assert_eq!(report.exit_code(&cli), 2);
+    assert_eq!(report.summary().incomplete, 2);
+    let json = report.json(cli.format).unwrap();
+    let rows = json["items"].as_array().unwrap();
+    let expected = [
+        ("a/Cargo.toml", "dependencies", Some("1.0.4")),
+        ("a/package.json", "dependencies", Some("1.0.2")),
+        ("a/package.json", "dependencies", None),
+        ("a/package.json", "toolchain", Some("2.0.3")),
+        ("b/package.json", "dependencies", None),
+        ("b/package.json", "devDependencies", Some("2.0.3")),
+        ("b/pyproject.toml", "project.dependencies", Some("1.0.5")),
+    ];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (file, section, selected)) in rows.iter().zip(expected) {
+        assert_eq!(
+            Path::new(row["manifest"].as_str().unwrap()),
+            Path::new(file)
+        );
+        assert_eq!(row["section"], section);
+        assert_eq!(row["selected"].as_str(), selected);
+        if selected.is_none() {
+            assert_eq!(row["name"], "missing");
+            assert_eq!(row["status"], "failed");
+            assert!(
+                row["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`missing`: HTTP 503")
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn duplicate_metadata_is_shared_but_targets_and_executions_are_independent() {
     let (server, registry) = registry().await;
@@ -1419,7 +1568,7 @@ fn dynamic_local_assignment_shadows_ancestor_pin_and_imported_builds_are_unverif
         Path::new("settings.gradle.kts"),
     )
     .unwrap();
-    assert!(!doc.context_issues.is_empty());
+    assert_eq!(doc.context_issues.len(), 1);
     assert!(doc.entries[0].reason.is_some());
 }
 
@@ -1608,6 +1757,66 @@ fn ordinary_npm_tool_names_do_not_gain_tool_compatibility() {
                 && r.compatibility.is_none()
                 && r.selection_policy.is_none())
     );
+}
+
+#[tokio::test]
+async fn strict_compatibility_preserves_order_and_updates_of_same_named_npm_packages() {
+    let (server, mut registry) = registry().await;
+    registry.endpoints.npm = format!("{}/npm", server.uri());
+    for name in ["gradle", "jdk"] {
+        metadata(
+            &server,
+            &format!("/npm/{name}"),
+            r#"{"dist-tags":{"latest":"2.0.0"}}"#,
+        )
+        .await;
+    }
+    let tmp = TempDir::new().unwrap();
+    let wrapper = "gradle/wrapper/gradle-wrapper.properties";
+    let original =
+        "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-bin.zip\n";
+    write(tmp.path(), wrapper, original);
+    let app = r#"{"dependencies":{"gradle":"^1.0.0"}}"#;
+    let ignored = r#"{"dependencies":{"ignored":"1.0.0"}}"#;
+    let root = r#"{"dependencies":{"jdk":"1.0.0"},"devDependencies":{"gradle":"~1.0.0"}}"#;
+    write(tmp.path(), "a/package.json", app);
+    write(tmp.path(), "b/package.json", ignored);
+    write(tmp.path(), "package.json", root);
+    let cli = Cli::parse_from([
+        "dcu",
+        "-d",
+        "-u",
+        "--compatible",
+        "--strict-compatibility",
+        "--reject",
+        "ignored",
+        "--format",
+        "json-report",
+    ]);
+    let report = execute_at(&cli, tmp.path(), &registry, false)
+        .await
+        .unwrap();
+    let json = report.json(cli.format).unwrap();
+    let rows = json["items"].as_array().unwrap();
+    let expected = [
+        ("gradle", "dependencies", Some("^2.0.0")),
+        ("gradle", "toolchain", None),
+        ("jdk", "dependencies", Some("2.0.0")),
+        ("gradle", "devDependencies", Some("~2.0.0")),
+    ];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (name, section, to)) in rows.iter().zip(expected) {
+        assert_eq!(row["name"], name);
+        assert_eq!(row["section"], section);
+        assert_eq!(row["to"].as_str(), to, "{row}");
+        assert_eq!(row["updated"], to.is_some());
+    }
+    assert_eq!(rows[1]["status"], "unverified");
+    assert_eq!(read(tmp.path(), wrapper), original);
+    assert_eq!(read(tmp.path(), "b/package.json"), ignored);
+    for (file, body) in [("a/package.json", app), ("package.json", root)] {
+        assert_eq!(read(tmp.path(), file), body.replace("1.0.0", "2.0.0"));
+    }
 }
 
 #[tokio::test]

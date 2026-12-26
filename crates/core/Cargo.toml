@@ -18,18 +18,18 @@ miette.workspace = true
 ignore.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
-tokio.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 node-semver.workspace = true
 semver.workspace = true
 pep440_rs.workspace = true
-futures.workspace = true
+futures-util.workspace = true
 toml_edit.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true
-rustls.workspace = true
 criterion.workspace = true
 
 [[bench]]

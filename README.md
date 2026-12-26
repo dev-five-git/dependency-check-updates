@@ -254,6 +254,10 @@ dcu --local-tools --format json-report
 
 ### Request sharing and limits
 
+Use `dcu -d -v` to see declaration and group counts for npm, crates.io and PyPI. The counts go to stderr, so `--format json-report` still produces clean JSON on stdout. Local Cargo paths count as groups and need no HTTP request.
+
+npm, crates.io and PyPI group packages across manifests before requesting metadata. Each group parses one response and builds at most one sorted version list, even when the response cache is full. The list is released after selecting versions for that group. Each declaration keeps its own version requirement, section, diagnostic name and position in the report. npm-backed tool pins join the same batch as library dependencies. Yarn 2+ tool pins still use the Yarn registry.
+
 One invocation shares in-flight public metadata requests and responses across repeated declarations, ordinary npm packages and `packageManager`, Maven libraries/plugins, tool pins and integrity sidecars. npm, crates.io and PyPI share the same bounded request layer. URL, explicit request headers and response-size limit are part of the key; versions are still selected independently for each pin and target. Failures are shared without changing the package name in each diagnostic. A new invocation starts fresh: no stale cross-run or user-wide disk cache is created.
 
 The shared layer allows 10 concurrent requests, retains at most 512 keys and 64 MiB of body data, and bounds individual metadata/integrity responses to 32/50 MiB. When retention is saturated, new lookups still run with response/concurrency bounds. GitHub Actions and OCI images retain their repository/auth-aware batch implementation, now batched across manifests to avoid duplicate tag queries; authenticated token exchanges are not blindly cached by URL.

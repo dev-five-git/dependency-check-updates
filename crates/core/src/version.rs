@@ -8,7 +8,8 @@
 
 use std::str::FromStr;
 
-use crate::types::TargetLevel;
+use crate::DcuError;
+use crate::types::{DependencySpec, ResolvedVersion, TargetLevel};
 use crate::util::strip_range_prefix;
 
 /// A version type the [`select_version`] algorithm can operate on.
@@ -212,6 +213,94 @@ where
     V::from_str(strip_range_prefix(current_req)).is_ok_and(|v| v.is_prerelease())
 }
 
+/// Metadata prepared for a single package and target, discarded after selection.
+pub enum PackageVersions<V> {
+    /// The answer is independent of the pin (e.g. publish date or local path).
+    Fixed(ResolvedVersion),
+    /// Ascending candidates and the registry's stable fallback.
+    Sorted {
+        /// Latest stable version reported by the registry.
+        latest: Option<String>,
+        /// Valid, available releases, including prereleases.
+        versions: Vec<V>,
+    },
+}
+
+impl<V: SelectableVersion + FromStr> PackageVersions<V> {
+    /// Apply this declaration's requirement to the prepared version list.
+    #[must_use]
+    pub fn select(&self, dep: &DependencySpec, target: TargetLevel) -> ResolvedVersion {
+        let answer = match self {
+            Self::Fixed(answer) => answer.clone(),
+            Self::Sorted { latest, versions } => ResolvedVersion {
+                latest: latest.clone(),
+                selected: parse_and_select(&dep.current_req, versions, target, latest.as_deref()),
+            },
+        };
+        tracing::debug!(package = %dep.name, current = %dep.current_req, %target, selected = ?answer.selected, "resolved version");
+        answer
+    }
+}
+
+/// Prepare each package once within one registry/target batch. The loader can
+/// skip enumerating versions for `latest` only if *all* its pins are stable.
+/// Select before returning from each future so even a large batch never needs
+/// to retain all the parsed responses at once.
+pub async fn resolve_packages<'a, K, V, Fut>(
+    registry: &'static str,
+    deps: impl IntoIterator<Item = &'a DependencySpec>,
+    target: TargetLevel,
+    key: impl Fn(&'a DependencySpec) -> K,
+    prepare: impl Fn(&'a DependencySpec, bool) -> Fut,
+) -> Vec<(usize, Result<ResolvedVersion, DcuError>)>
+where
+    K: Eq + std::hash::Hash,
+    V: SelectableVersion + FromStr,
+    Fut: Future<Output = Result<PackageVersions<V>, DcuError>>,
+{
+    let mut groups = std::collections::HashMap::new();
+    let mut declarations = 0;
+    for (index, dep) in deps.into_iter().enumerate() {
+        declarations += 1;
+        groups
+            .entry(key(dep))
+            .or_insert_with(Vec::new)
+            .push((index, dep));
+    }
+    if !groups.is_empty() {
+        tracing::info!(registry, declarations, groups = groups.len(), %target, "resolving package groups");
+    }
+    let batches = futures_util::future::join_all(groups.into_values().map(|group| {
+        let stable_latest = target == TargetLevel::Latest
+            && !group
+                .iter()
+                .any(|(_, dep)| current_req_is_prerelease::<V>(&dep.current_req));
+        let request = prepare(group[0].1, stable_latest);
+        async move {
+            let package = request.await.map_err(|error| match error {
+                DcuError::RegistryLookup { detail, .. } => detail,
+                other => other.to_string(),
+            });
+            let mut results = Vec::with_capacity(group.len());
+            for (index, dep) in group {
+                let result = package
+                    .as_ref()
+                    .map(|package| package.select(dep, target))
+                    .map_err(|detail| DcuError::RegistryLookup {
+                        package: dep.name.clone(),
+                        detail: detail.clone(),
+                    });
+                results.push((index, result));
+            }
+            results
+        }
+    }))
+    .await;
+    let mut results: Vec<_> = batches.into_iter().flatten().collect();
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +317,82 @@ mod tests {
 
     fn parse(s: &str) -> Option<semver::Version> {
         semver::Version::parse(s).ok()
+    }
+
+    #[tokio::test]
+    async fn shared_loader_errors_keep_each_declaration_name_and_cause() {
+        let deps = ["Example_Pkg", "example-pkg"].map(|name| DependencySpec {
+            name: name.into(),
+            current_req: "1.0.0".into(),
+            section: crate::DependencySection::Dependencies,
+            path_version: None,
+        });
+        let cause = || DcuError::NoManifest {
+            path: "missing".into(),
+        };
+        let expected_detail = cause().to_string();
+        let results = resolve_packages::<_, semver::Version, _>(
+            "test",
+            &deps,
+            TargetLevel::Latest,
+            |_| "example-pkg",
+            |_, _| std::future::ready(Err(cause())),
+        )
+        .await;
+
+        assert_eq!(results.len(), deps.len());
+        for (index, result) in results {
+            let Err(DcuError::RegistryLookup { package, detail }) = result else {
+                panic!("expected a registry error for declaration {index}");
+            };
+            assert_eq!(package, deps[index].name);
+            assert_eq!(detail, expected_detail);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepares_once_per_group_even_when_pins_and_sections_differ() {
+        use crate::DependencySection::{Dependencies, DevDependencies};
+        let deps = [
+            ("first", "^1.0.0", Dependencies),
+            ("second", "~1.0.0", Dependencies),
+            ("first", "2.0.0-rc.1", DevDependencies),
+        ]
+        .map(|(name, req, section)| DependencySpec {
+            name: name.into(),
+            current_req: req.into(),
+            section,
+            path_version: None,
+        });
+        let prepares = std::cell::Cell::new(0);
+        let results = resolve_packages(
+            "test",
+            &deps,
+            TargetLevel::Latest,
+            |dep| &dep.name,
+            |dep, stable_latest| {
+                prepares.set(prepares.get() + 1);
+                assert_eq!(stable_latest, dep.name == "second");
+                std::future::ready(Ok(PackageVersions::Sorted {
+                    latest: Some("1.0.1".into()),
+                    versions: vers(&["1.0.1", "2.0.0-rc.2"]),
+                }))
+            },
+        )
+        .await;
+        assert_eq!(prepares.get(), 2);
+        let selected: Vec<_> = results
+            .into_iter()
+            .map(|(i, r)| (i, r.unwrap().selected.unwrap()))
+            .collect();
+        assert_eq!(
+            selected,
+            [
+                (0, "1.0.1".to_owned()),
+                (1, "1.0.1".to_owned()),
+                (2, "2.0.0-rc.2".to_owned())
+            ]
+        );
     }
 
     /// Whole-algorithm coverage for [`select_version`] against

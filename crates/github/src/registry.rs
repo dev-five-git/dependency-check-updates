@@ -281,11 +281,12 @@ impl GitHubActionsRegistry {
         }
 
         // Step 2: fan out fetches in parallel.
-        let fetched = futures::future::join_all(unique_repos.into_iter().map(|repo| async move {
-            let result = self.fetch_tags(&repo).await;
-            (repo, result)
-        }))
-        .await;
+        let fetched =
+            futures_util::future::join_all(unique_repos.into_iter().map(|repo| async move {
+                let result = self.fetch_tags(&repo).await;
+                (repo, result)
+            }))
+            .await;
         // Build prepared tag data ONCE per unique repo (parse + sort +
         // highest-stable). A workflow that uses the same repo across N jobs
         // now pays this cost once instead of N times. Pre-size to avoid
@@ -557,7 +558,7 @@ mod tests {
     /// require boilerplate to silence `unused_variables`. Calling it inline
     /// at the top of each test reads cleanly and stays clippy-clean.
     fn install_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
     }
 
     fn make_tag(name: &str) -> Tag {

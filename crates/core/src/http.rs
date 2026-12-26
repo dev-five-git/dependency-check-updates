@@ -23,6 +23,16 @@ pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 10;
 /// Default per-request timeout, in seconds.
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 
+/// Initialize the TLS provider for clients built with `rustls-no-provider`.
+/// An application that already installed a provider keeps its original choice.
+pub fn install_default_tls_provider() {
+    #[allow(
+        deprecated,
+        reason = "Keep the existing ring provider on supported targets"
+    )]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Build the shared `reqwest::Client` used by every registry.
 ///
 /// Applies the default timeout and a `dependency-check-updates/<version>`
@@ -89,13 +99,8 @@ pub async fn send_checked(
 /// Drive a batch of per-dependency resolutions concurrently while preserving
 /// the input ordering.
 ///
-/// Every per-ecosystem registry whose `resolve_version` is an `async fn` over
-/// a single dep funnels through this helper. Centralising the
-/// `join_all`-over-`enumerate().map()` pipeline keeps the concurrency model —
-/// no `tokio::spawn`, so no per-dep `JoinHandle` allocation and no
-/// `DependencySpec`/`Arc` clones (each dep is borrowed for the duration of the
-/// `.await`) — defined in one place. Real concurrency still comes from each
-/// registry's `Semaphore`-gated HTTP requests, which cooperate via `.await`.
+/// Use this for independent lookups. For package metadata shared across
+/// requirements, use [`crate::version::resolve_packages`].
 ///
 /// `join_all` preserves the source order of the iterator, so callers can rely
 /// on `result[i].0 == i` and no post-sort is needed.
@@ -107,7 +112,7 @@ where
     F: Fn(&'a DependencySpec) -> Fut,
     Fut: Future<Output = Result<ResolvedVersion, DcuError>>,
 {
-    futures::future::join_all(deps.iter().enumerate().map(|(idx, dep)| {
+    futures_util::future::join_all(deps.iter().enumerate().map(|(idx, dep)| {
         let fut = resolve_one(dep);
         async move { (idx, fut.await) }
     }))
@@ -120,8 +125,44 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     #[tokio::test]
+    async fn independent_lookups_keep_input_indices_when_the_first_finishes_last() {
+        let deps = ["slow", "missing"].map(|name| DependencySpec {
+            name: name.into(),
+            current_req: "1.0.0".into(),
+            section: crate::DependencySection::Dependencies,
+            path_version: None,
+        });
+        let completed = tokio::sync::Notify::new();
+        let results = resolve_batch_concurrent(&deps, |dep| async {
+            if dep.name == "missing" {
+                completed.notify_one();
+                return Err(DcuError::RegistryLookup {
+                    package: dep.name.clone(),
+                    detail: "HTTP 404".into(),
+                });
+            }
+            completed.notified().await;
+            Ok(ResolvedVersion {
+                latest: Some("2.0.0".into()),
+                selected: Some("1.0.1".into()),
+            })
+        })
+        .await;
+        let [
+            (0, Ok(found)),
+            (1, Err(DcuError::RegistryLookup { package, detail })),
+        ] = results.as_slice()
+        else {
+            panic!("unexpected lookup order: {results:?}");
+        };
+        assert_eq!(found.selected.as_deref(), Some("1.0.1"));
+        assert_eq!(package, "missing");
+        assert_eq!(detail, "HTTP 404");
+    }
+
+    #[tokio::test]
     async fn checked_requests_preserve_success_and_report_http_and_network_failures() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/ok"))
             .respond_with(ResponseTemplate::new(200))

@@ -2,7 +2,7 @@
 //! Keys include all explicitly supplied headers and response size policy. This
 //! client has no auth defaults or cookie jar; credentials are never logged.
 use crate::{DEFAULT_MAX_CONCURRENT_REQUESTS, DcuError, build_client};
-use futures::future::{BoxFuture, FutureExt, Shared};
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use reqwest::header::HeaderMap;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -79,6 +79,15 @@ impl MetadataCache {
                 sequence: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Fetch registry metadata using the standard size limit and no custom headers.
+    ///
+    /// # Errors
+    /// Returns a registry diagnostic on HTTP/network failure or oversized data.
+    pub async fn get_metadata(&self, url: &str, name: &str) -> Result<Arc<[u8]>, DcuError> {
+        self.get(url, HeaderMap::new(), Self::METADATA_LIMIT, name)
+            .await
     }
 
     /// Fetch bounded bytes, reusing an equivalent GET (URL, headers, limit).
@@ -201,6 +210,7 @@ async fn fetch(
         }
         bytes.extend_from_slice(&chunk);
     }
+    #[allow(deprecated, reason = "AtomicUsize::try_update requires Rust 1.95")]
     let retained = cacheable
         && cached_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -221,7 +231,7 @@ mod tests {
 
     #[tokio::test]
     async fn shares_requests_but_separates_headers_urls_and_executions() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/metadata"))
             .and(header("accept", "application/json"))
@@ -239,7 +249,7 @@ mod tests {
         let url = format!("{}/metadata", server.uri());
         let mut headers = HeaderMap::new();
         headers.insert("accept", "application/json".parse().unwrap());
-        let results = futures::future::join_all(
+        let results = futures_util::future::join_all(
             (0..20).map(|_| cache.get(&url, headers.clone(), 100, "one")),
         )
         .await;
@@ -262,7 +272,7 @@ mod tests {
             .await;
         assert_eq!(
             MetadataCache::new()
-                .get(&url, HeaderMap::new(), 100, "new")
+                .get_metadata(&url, "new")
                 .await
                 .unwrap()
                 .as_ref(),
@@ -271,8 +281,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_gets_share_one_of_ten_in_flight_slots_across_clones() {
+        crate::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(10)
+            .mount(&server)
+            .await;
+        let cache = MetadataCache::new();
+        let other = cache.clone();
+        let urls: Vec<_> = (0..11).map(|i| format!("{}/{i}", server.uri())).collect();
+        let mut requests = futures_util::future::join_all(urls.iter().flat_map(|url| {
+            [&cache, &other].map(|client| client.get(url, HeaderMap::new(), 100, "pkg"))
+        }));
+
+        // Poll once before yielding to the network, then reject only the queued GET.
+        assert!(futures_util::poll!(&mut requests).is_pending());
+        cache.state.semaphore.close();
+        let results = requests.await;
+        assert!(results[..20].iter().all(Result::is_ok));
+        assert!(results[20..].iter().all(Result::is_err));
+    }
+
+    #[tokio::test]
     async fn failed_requests_are_shared_and_errors_keep_each_consumers_name() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/failed"))
             .respond_with(ResponseTemplate::new(503))
@@ -281,7 +315,7 @@ mod tests {
             .await;
         let cache = MetadataCache::new();
         let url = format!("{}/failed", server.uri());
-        let (a, b) = futures::join!(
+        let (a, b) = futures_util::join!(
             cache.get(&url, HeaderMap::new(), 100, "first"),
             cache.get(&url, HeaderMap::new(), 100, "second")
         );
@@ -291,7 +325,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_limits_are_enforced_and_not_shared_with_other_limits() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/large"))
             .respond_with(ResponseTemplate::new(200).set_body_string("1234567890"))
@@ -314,7 +348,7 @@ mod tests {
     #[tokio::test]
     async fn chunked_bodies_cannot_bypass_the_response_size_limit() {
         use std::io::{Read, Write};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http::install_default_tls_provider();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/stream", listener.local_addr().unwrap());
         let peer = std::thread::spawn(move || {
@@ -340,7 +374,7 @@ mod tests {
 
     #[tokio::test]
     async fn authorization_and_repository_urls_are_distinct_cache_keys() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http::install_default_tls_provider();
         let server = MockServer::start().await;
         for (url, token, body) in [
             ("/one", "Bearer one", "first"),
@@ -375,7 +409,7 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_byte_budget_does_not_break_lookups_or_retain_more_bodies() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/body"))
             .respond_with(ResponseTemplate::new(200).set_body_string("body"))
@@ -407,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn canceling_last_caller_does_not_keep_cache_state_in_a_reference_cycle() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/slow"))
             .respond_with(
@@ -422,8 +456,8 @@ mod tests {
         let url = format!("{}/slow", server.uri());
         {
             let pending = cache.get(&url, HeaderMap::new(), 100, "consumer");
-            futures::pin_mut!(pending);
-            assert!(futures::poll!(pending).is_pending());
+            futures_util::pin_mut!(pending);
+            assert!(futures_util::poll!(pending).is_pending());
         }
         drop(cache);
         assert!(weak.upgrade().is_none());
@@ -431,7 +465,7 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_key_budget_keeps_request_count_bounded_without_failing_new_lookups() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/new"))
             .respond_with(ResponseTemplate::new(200).set_body_string("body"))

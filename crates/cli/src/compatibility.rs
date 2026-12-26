@@ -1,7 +1,9 @@
 //! Deliberately bounded official compatibility checks, not a dependency solver.
 use crate::compatibility_rules::Rules;
 use crate::project::Document;
-use dependency_check_updates_core::{DependencySpec, PlannedUpdate, pad_to_three_segments};
+use dependency_check_updates_core::{
+    DependencySection, DependencySpec, PlannedUpdate, pad_to_three_segments,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -156,7 +158,8 @@ fn block_coupled(
     let before: HashMap<_, _> = plans.iter().map(|(p, u)| (p.clone(), u.len())).collect();
     for d in members {
         if let Some(updates) = plans.get_mut(&d.path) {
-            updates.retain(|u| !related(&u.name));
+            // Ordinary packages can also be named gradle or jdk.
+            updates.retain(|u| !crate::run::project_section(u.section) || !related(&u.name));
         }
         for (source, dep) in &d.resolved_uses {
             if related(&dep.name)
@@ -171,7 +174,7 @@ fn block_coupled(
     // Ancestor JDK/wrapper pins apply to this build too.
     for (path, updates) in plans.iter_mut() {
         if root.starts_with(path.parent().unwrap_or(path)) {
-            updates.retain(|u| u.name != "jdk");
+            updates.retain(|u| u.section != DependencySection::Toolchain || u.name != "jdk");
         }
         let wrapper_root = path.parent().and_then(Path::parent).and_then(Path::parent);
         if documents
@@ -179,7 +182,7 @@ fn block_coupled(
             .is_some_and(|d| d.distribution.is_some())
             && wrapper_root.is_some_and(|p| root.starts_with(p))
         {
-            updates.retain(|u| u.name != "gradle");
+            updates.retain(|u| u.section != DependencySection::Toolchain || u.name != "gradle");
         }
     }
     plans
@@ -335,6 +338,18 @@ pub(crate) fn check_with_rules(values: &[(&str, &str)], rules: &Rules) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sdk_33_is_the_last_level_without_an_extra_agp_minimum() {
+        let base = [
+            ("com.android.tools.build:gradle", "8.7.2"),
+            ("gradle", "8.9"),
+            ("jdk", "17"),
+            ("android.compileSdk", "33"),
+            ("android.targetSdk", "32"),
+        ];
+        assert!(check(&base).starts_with("verified:"));
+    }
+
     #[test]
     fn undocumented_sdk_kotlin_and_jdk_versions_remain_unverified() {
         let base = [

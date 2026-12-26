@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub(crate) struct ToolRegistry {
     pub cache: MetadataCache,
     pub endpoints: Endpoints,
-    npm: dependency_check_updates_node::NpmRegistry,
+    pub npm: dependency_check_updates_node::NpmRegistry,
     pub private_repositories: std::collections::HashMap<String, reqwest::header::HeaderMap>,
     pub private_cache: Option<MetadataCache>,
 }
@@ -55,6 +55,28 @@ impl Default for Endpoints {
     }
 }
 
+/// Yarn 2+ uses the official Yarn tags endpoint. Unsupported declarations
+/// must still go through the tool diagnostic path even if their name matches.
+pub(crate) fn npm_tool(entry: &Entry) -> bool {
+    let dep = &entry.dep;
+    dep.section == Section::Toolchain
+        && entry
+            .reason
+            .as_ref()
+            .is_none_or(|r| r.starts_with("channel preserved"))
+        && match dep.name.as_str() {
+            "npm" | "pnpm" => true,
+            "yarn" => dep
+                .current_req
+                .trim_start_matches('v')
+                .split('.')
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_none_or(|v| v < 2),
+            _ => false,
+        }
+}
+
 impl ToolRegistry {
     pub fn fresh_execution(&self) -> Self {
         let mut result = Self::with_endpoints(self.endpoints.clone());
@@ -85,7 +107,7 @@ impl ToolRegistry {
     }
 
     async fn text(&self, url: &str, name: &str) -> Result<String, DcuError> {
-        let bytes = self.bytes(url, name, MetadataCache::METADATA_LIMIT).await?;
+        let bytes = self.cache.get_metadata(url, name).await?;
         String::from_utf8(bytes.to_vec()).map_err(|e| error(name, e.to_string()))
     }
     async fn bytes(&self, url: &str, name: &str, limit: usize) -> Result<Arc<[u8]>, DcuError> {
@@ -114,15 +136,10 @@ impl ToolRegistry {
         if matches!(dep.section, Section::Maven | Section::GradlePlugin) {
             return self.maven(entry, target).await;
         }
-        if dep.name == "yarn"
-            && dep
-                .current_req
-                .trim_start_matches('v')
-                .split('.')
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .is_some_and(|v| v >= 2)
-        {
+        if npm_tool(entry) {
+            return self.npm.resolve_version(dep, target).await;
+        }
+        if dep.name == "yarn" {
             let json = self.json(&self.endpoints.yarn, "yarn").await?;
             let tags = &json["tags"];
             let versions = if let Some(tags) = tags.as_array() {
@@ -137,15 +154,6 @@ impl ToolRegistry {
             return choose(&versions, &dep.current_req, target, None);
         }
         let (versions, newest) = match dep.name.as_str() {
-            "npm" | "pnpm" | "yarn" => {
-                let spec = dep.clone();
-                let result = self.npm.resolve_batch(&[spec], target).await;
-                return result
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| error(&dep.name, "empty npm response"))?
-                    .1;
-            }
             "gradle" => {
                 let json = self.json(&self.endpoints.gradle, "gradle").await?;
                 let rows = json
@@ -694,7 +702,7 @@ mod tests {
     #[tokio::test]
     async fn supported_repository_failures_do_not_report_no_versions_as_current() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/g/a/maven-metadata.xml"))
             .respond_with(ResponseTemplate::new(503))
@@ -742,8 +750,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn yarn_classic_uses_npm_and_respects_the_target_on_repeated_lookups() {
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        Mock::given(path("/npm/yarn"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dist-tags": {"latest": "1.22.3"},
+                "versions": {"1.21.1": {}, "1.22.3": {}},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            npm: format!("{}/npm", server.uri()),
+            yarn: format!("{}/modern", server.uri()),
+            ..Endpoints::default()
+        });
+        let pin = entry("yarn", "1.21.0", Section::Toolchain);
+        for (target, expected) in [
+            (TargetLevel::Patch, "1.21.1"),
+            (TargetLevel::Latest, "1.22.3"),
+        ] {
+            let answer = registry.resolve(&pin, target).await.unwrap();
+            assert_eq!(answer.latest.as_deref(), Some("1.22.3"));
+            assert_eq!(answer.selected.as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn yarn_object_tags_invalid_metadata_and_rust_patch_index_are_fixed() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         for (url, body) in [
             ("/yarn", r#"{"tags":{"2.0.0":{},"2.1.0":{}}}"#),
@@ -827,7 +863,7 @@ mod tests {
 
     #[tokio::test]
     async fn maven_coordinate_missing_repository_and_404_are_not_current() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         let registry = ToolRegistry::new();
         let mut dep = entry("group:bad/artifact", "1.0", Section::Maven);
@@ -861,7 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_checksum_hash_algorithm_and_untrusted_tarball_block_sidecars() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         Mock::given(path("/gradle-9.0-bin.zip.sha256"))
             .respond_with(ResponseTemplate::new(200).set_body_string("invalid"))

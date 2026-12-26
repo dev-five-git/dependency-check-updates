@@ -6,9 +6,10 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tracing::{debug, trace};
 
+use dependency_check_updates_core::version::{PackageVersions, resolve_packages};
 use dependency_check_updates_core::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, DcuError, DependencySpec, MetadataCache, ResolvedVersion,
-    TargetLevel,
+    TargetLevel, current_req_is_prerelease,
 };
 
 /// crates.io registry client.
@@ -75,15 +76,7 @@ impl CratesIoRegistry {
         let url = format!("{}/crates/{name}/versions", self.base_url);
         debug!(crate_name = name, %url, "fetching crate versions");
 
-        let response = self
-            .cache
-            .get(
-                &url,
-                reqwest::header::HeaderMap::new(),
-                MetadataCache::METADATA_LIMIT,
-                name,
-            )
-            .await?;
+        let response = self.cache.get_metadata(&url, name).await?;
         let resp: CratesIoResponse =
             serde_json::from_slice(&response).map_err(|e| DcuError::RegistryLookup {
                 package: name.to_owned(),
@@ -103,93 +96,101 @@ impl CratesIoRegistry {
         dep: &DependencySpec,
         target: TargetLevel,
     ) -> Result<ResolvedVersion, DcuError> {
-        // Local path dependency: the version is dictated by the crate on disk
-        // (resolved at parse time), not crates.io. Short-circuit before any
-        // network call so the declared `version` is synced to that local crate.
-        if let Some(local) = &dep.path_version {
-            return Ok(ResolvedVersion {
-                latest: Some(local.clone()),
-                selected: Some(local.clone()),
-            });
-        }
-
-        let crate_versions = self.fetch_versions(&dep.name).await?;
-
-        // One pass instead of two: the previous form walked
-        // `crate_versions` once to count yanked entries (purely for the
-        // `trace!` diagnostic below) and once more to parse the non-yanked
-        // ones. Pre-size `versions` to skip the grow-loop reallocations on
-        // long version lists. See 0007-analyze.md F3.
-        let mut yanked_count = 0usize;
-        let mut versions: Vec<semver::Version> = Vec::with_capacity(crate_versions.len());
-        for v in &crate_versions {
-            if v.yanked {
-                yanked_count += 1;
-            } else if let Ok(parsed) = semver::Version::parse(&v.num) {
-                versions.push(parsed);
-            }
-        }
-        versions.sort_unstable();
-
-        trace!(
-            crate_name = %dep.name,
-            total = crate_versions.len(),
-            yanked = yanked_count,
-            available = versions.len(),
-            "fetched version list"
-        );
-
-        let latest = dependency_check_updates_core::highest_stable(&versions);
-
-        let selected = if target == TargetLevel::Newest {
-            // "Newest" = most recently published by date, which can differ from
-            // the highest version (e.g. a patch backported to an old major
-            // after a new major shipped). crates.io exposes `created_at` per
-            // version, so resolve it from dates rather than semver ordering.
-            newest_by_date(&crate_versions).or_else(|| versions.last().map(ToString::to_string))
-        } else {
-            // Shared strip→parse→select sequence centralised in `core`;
-            // crates.io's `latest` (highest stable) doubles as the fallback for
-            // the stable-`Latest` and unparseable-`Minor`/`Patch` cases.
-            dependency_check_updates_core::parse_and_select(
-                &dep.current_req,
-                &versions,
-                target,
-                latest.as_deref(),
-            )
-        };
-
-        // NOTE: we do NOT filter out versions that satisfy the current requirement.
-        // ncu-style behavior updates the manifest spec itself; `compute_updates` in
-        // the CLI uses bare-version comparison as the single source of truth.
-
-        debug!(
-            crate_name = %dep.name,
-            current = %dep.current_req,
-            selected = ?selected,
-            target = %target,
-            "resolved version"
-        );
-
-        Ok(ResolvedVersion { latest, selected })
+        let stable_latest = target == TargetLevel::Latest
+            && !current_req_is_prerelease::<semver::Version>(&dep.current_req);
+        Ok(self
+            .prepare(dep, target, stable_latest)
+            .await?
+            .select(dep, target))
     }
 
-    /// Resolve versions for a batch of dependencies concurrently.
-    ///
-    /// Delegates the `join_all` pipeline to
-    /// [`dependency_check_updates_core::resolve_batch_concurrent`] so the
-    /// concurrency model — no `tokio::spawn`, no per-dep `JoinHandle` /
-    /// `DependencySpec` clones, source-order preserved — lives in exactly one
-    /// place across every per-dep registry.
+    /// Prepare one response per package and select independently in input order.
     pub async fn resolve_batch(
         &self,
         deps: &[DependencySpec],
         target: TargetLevel,
     ) -> Vec<(usize, Result<ResolvedVersion, DcuError>)> {
-        dependency_check_updates_core::resolve_batch_concurrent(deps, |dep| {
-            self.resolve_version(dep, target)
-        })
+        self.resolve_batch_refs(deps, target).await
+    }
+
+    /// Resolve declarations borrowed from multiple manifests without cloning them.
+    pub async fn resolve_batch_refs<'a>(
+        &self,
+        deps: impl IntoIterator<Item = &'a DependencySpec>,
+        target: TargetLevel,
+    ) -> Vec<(usize, Result<ResolvedVersion, DcuError>)> {
+        resolve_packages(
+            "crates.io",
+            deps,
+            target,
+            |dep| (&dep.name, &dep.path_version),
+            |dep, stable_latest| self.prepare(dep, target, stable_latest),
+        )
         .await
+    }
+
+    async fn prepare(
+        &self,
+        dep: &DependencySpec,
+        target: TargetLevel,
+        stable_latest: bool,
+    ) -> Result<PackageVersions<semver::Version>, DcuError> {
+        // Local path dependency: the version is dictated by the crate on disk
+        // (resolved at parse time), not crates.io. Short-circuit before any
+        // network call so the declared `version` is synced to that local crate.
+        if let Some(local) = &dep.path_version {
+            return Ok(PackageVersions::Fixed(ResolvedVersion {
+                latest: Some(local.clone()),
+                selected: Some(local.clone()),
+            }));
+        }
+
+        let crate_versions = self.fetch_versions(&dep.name).await?;
+
+        let mut yanked_count = 0usize;
+        let mut available = 0usize;
+        let candidates = crate_versions.iter().filter_map(|v| {
+            if v.yanked {
+                yanked_count += 1;
+                return None;
+            }
+            let parsed = semver::Version::parse(&v.num).ok()?;
+            available += 1;
+            Some(parsed)
+        });
+        let result = if stable_latest {
+            let latest = candidates
+                .filter(|v| v.pre.is_empty())
+                .max()
+                .map(|v| v.to_string());
+            PackageVersions::Fixed(ResolvedVersion {
+                selected: latest.clone(),
+                latest,
+            })
+        } else {
+            let mut versions = Vec::with_capacity(crate_versions.len());
+            versions.extend(candidates);
+            versions.sort_unstable();
+            let latest = dependency_check_updates_core::highest_stable(&versions);
+            if target == TargetLevel::Newest {
+                // A backported patch can be newer than the highest version.
+                let selected = newest_by_date(&crate_versions)
+                    .or_else(|| versions.last().map(ToString::to_string));
+                PackageVersions::Fixed(ResolvedVersion { latest, selected })
+            } else {
+                PackageVersions::Sorted { latest, versions }
+            }
+        };
+
+        trace!(
+            crate_name = %dep.name,
+            total = crate_versions.len(),
+            yanked = yanked_count,
+            available,
+            "fetched version list"
+        );
+
+        Ok(result)
     }
 }
 
@@ -234,7 +235,7 @@ mod tests {
     /// or unused variable. A plain shared helper preserves the
     /// "repeated setup" intent without that friction.
     fn install_tls_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
     }
 
     fn make_versions(vers: &[&str]) -> Vec<semver::Version> {
@@ -273,6 +274,104 @@ mod tests {
         );
         assert_eq!(a.unwrap().selected.as_deref(), Some("1.0.1"));
         assert_eq!(b.unwrap().selected.as_deref(), Some("2.0.1"));
+    }
+
+    #[tokio::test]
+    async fn latest_skips_sorting_stable_groups_and_preserves_prerelease_pins() {
+        install_tls_provider();
+        let server = MockServer::start().await;
+        Mock::given(path("/crates/serde/versions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"versions": [
+                    {"num": "1.9.0", "yanked": false},
+                    {"num": "2.0.0-rc.2", "yanked": false},
+                    {"num": "1.10.0", "yanked": false},
+                    {"num": "3.0.0", "yanked": true},
+                    {"num": "invalid", "yanked": false}
+                ]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = CratesIoRegistry::with_base_url(&server.uri());
+        let deps = [serde_dep("^1.0.0"), serde_dep("=2.0.0-rc.1")];
+        let target = TargetLevel::Latest;
+        let prepared = registry.prepare(&deps[0], target, true).await.unwrap();
+        let PackageVersions::Fixed(stable) = prepared else {
+            panic!("stable latest should not build a candidate list");
+        };
+        assert_eq!(stable.latest.as_deref(), Some("1.10.0"));
+        assert_eq!(stable.selected, stable.latest);
+        let mixed = registry.resolve_batch(&deps, target).await;
+        for (i, expected) in ["1.10.0", "2.0.0-rc.2"].iter().enumerate() {
+            let result = mixed[i].1.as_ref().unwrap();
+            assert_eq!(result.latest, stable.latest);
+            assert_eq!(result.selected.as_deref(), Some(*expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_has_no_stable_fallback_when_only_prereleases_remain() {
+        install_tls_provider();
+        let server = MockServer::start().await;
+        mock_versions_endpoint(
+            &server,
+            "serde",
+            json!({"versions": [
+                {"num": "1.0.0", "yanked": true},
+                {"num": "2.0.0-rc.2", "yanked": false}
+            ]}),
+        )
+        .await;
+        let registry = CratesIoRegistry::with_base_url(&server.uri());
+        let result = registry
+            .resolve_version(&serde_dep("*"), TargetLevel::Latest)
+            .await
+            .unwrap();
+        assert_eq!(result.latest, None);
+        assert_eq!(result.selected, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_batch_keeps_local_versions_separate_from_remote_pins() {
+        install_tls_provider();
+        let server = MockServer::start().await;
+        Mock::given(path("/crates/serde/versions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"versions": [
+                    {"num": "2.0.9", "yanked": true},
+                    {"num": "2.0.1", "yanked": false},
+                    {"num": "1.0.3", "yanked": false}
+                ]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let local = |version: &str| DependencySpec {
+            path_version: Some(version.to_owned()),
+            ..serde_dep("1.0.0")
+        };
+        let deps = [
+            local("0.8.0"),
+            serde_dep("1.0.0"),
+            local("0.9.0"),
+            serde_dep("2.0.0"),
+        ];
+        let registry = CratesIoRegistry::with_base_url(&server.uri());
+        let results = registry.resolve_batch(&deps, TargetLevel::Patch).await;
+        assert_eq!(results.len(), deps.len());
+        let expected = [
+            ("0.8.0", "0.8.0"),
+            ("2.0.1", "1.0.3"),
+            ("0.9.0", "0.9.0"),
+            ("2.0.1", "2.0.1"),
+        ];
+        for (i, (latest, selected)) in expected.into_iter().enumerate() {
+            assert_eq!(results[i].0, i);
+            let resolved = results[i].1.as_ref().unwrap();
+            assert_eq!(resolved.latest.as_deref(), Some(latest));
+            assert_eq!(resolved.selected.as_deref(), Some(selected));
+        }
     }
 
     async fn mock_versions_endpoint(

@@ -473,7 +473,7 @@ mod tests {
         use crate::{project, tool_registry::Endpoints};
         use dependency_check_updates_core::{ManifestKind, ManifestRef};
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
         let gradle: Vec<_> = (0..65)
             .map(|i| serde_json::json!({"version":format!("8.14.{i}")}))

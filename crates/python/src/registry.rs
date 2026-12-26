@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use tokio::sync::Semaphore;
-use tracing::{debug, trace};
+use tracing::debug;
 
+use dependency_check_updates_core::version::{PackageVersions, resolve_packages};
 use dependency_check_updates_core::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, DcuError, DependencySpec, MetadataCache, ResolvedVersion,
-    TargetLevel, current_req_is_prerelease, parse_and_select,
+    TargetLevel, current_req_is_prerelease,
 };
 
 /// `PyPI` registry client.
@@ -55,6 +56,10 @@ fn is_usable_release(files: &[PyPiFile]) -> bool {
     files.iter().any(|f| !f.yanked)
 }
 
+fn normalized_name(name: &str) -> String {
+    name.to_lowercase().replace('_', "-")
+}
+
 impl PyPiRegistry {
     /// Create a new `PyPI` registry client.
     #[must_use]
@@ -94,19 +99,11 @@ impl PyPiRegistry {
             .expect("semaphore is never closed");
 
         // PyPI uses normalized names (lowercase, hyphens)
-        let normalized = name.to_lowercase().replace('_', "-");
+        let normalized = normalized_name(name);
         let url = format!("{}/{normalized}/json", self.base_url);
         debug!(package = name, %url, "fetching PyPI package info");
 
-        let response = self
-            .cache
-            .get(
-                &url,
-                reqwest::header::HeaderMap::new(),
-                MetadataCache::METADATA_LIMIT,
-                name,
-            )
-            .await?;
+        let response = self.cache.get_metadata(&url, name).await?;
         serde_json::from_slice(&response).map_err(|e| DcuError::RegistryLookup {
             package: name.to_owned(),
             detail: format!("failed to parse response: {e}"),
@@ -130,36 +127,52 @@ impl PyPiRegistry {
         dep: &DependencySpec,
         target: TargetLevel,
     ) -> Result<ResolvedVersion, DcuError> {
+        let stable_latest = target == TargetLevel::Latest
+            && !current_req_is_prerelease::<pep440_rs::Version>(&dep.current_req);
+        Ok(self
+            .prepare(dep, target, stable_latest)
+            .await?
+            .select(dep, target))
+    }
+
+    /// Prepare one response per package and select independently in input order.
+    pub async fn resolve_batch(
+        &self,
+        deps: &[DependencySpec],
+        target: TargetLevel,
+    ) -> Vec<(usize, Result<ResolvedVersion, DcuError>)> {
+        self.resolve_batch_refs(deps, target).await
+    }
+
+    /// Resolve declarations borrowed from multiple manifests without cloning them.
+    pub async fn resolve_batch_refs<'a>(
+        &self,
+        deps: impl IntoIterator<Item = &'a DependencySpec>,
+        target: TargetLevel,
+    ) -> Vec<(usize, Result<ResolvedVersion, DcuError>)> {
+        resolve_packages(
+            "PyPI",
+            deps,
+            target,
+            |dep| normalized_name(&dep.name),
+            |dep, stable_latest| self.prepare(dep, target, stable_latest),
+        )
+        .await
+    }
+
+    async fn prepare(
+        &self,
+        dep: &DependencySpec,
+        target: TargetLevel,
+        stable_latest: bool,
+    ) -> Result<PackageVersions<pep440_rs::Version>, DcuError> {
         let info = self.fetch_package_info(&dep.name).await?;
 
         // PyPI's `info.version` is the canonical latest stable; it doubles as
         // the fallback for `Latest`/empty-list and unparseable `Minor`/`Patch`.
         let latest = Some(info.info.version);
 
-        // Detect if the user's current requirement is a prerelease. When it
-        // is, we cannot use the `info.version` fast path because the user may
-        // be ahead of the canonical stable version (e.g. `2.0.0rc1` while
-        // `info.version` points at `1.1.20`), and we must consider the full
-        // release list to preserve the prerelease-tail policy that
-        // `parse_and_select` encodes. An unparseable requirement (e.g. `"*"`)
-        // is treated as stable, matching the slow path's `current = None`
-        // branch which also routes through `latest_for_stable = info.version`.
-        let current_is_prerelease =
-            current_req_is_prerelease::<pep440_rs::Version>(&dep.current_req);
-
-        // Fast path: Latest + current is stable → return PyPI's canonical
-        // `info.version` directly. The slow path's `parse_and_select` arm for
-        // (`Latest`, stable current) is documented to fall back to
-        // `latest_for_stable` (= `info.version`), so this is byte-equivalent —
-        // it just avoids enumerating + parsing + sorting every release.
-        // Mirrors the `dist-tags.latest` fast path in
-        // `crates/node/src/registry.rs::resolve_version`.
-        let selected = if target == TargetLevel::Latest && !current_is_prerelease {
-            trace!(
-                package = %dep.name,
-                latest = ?latest,
-                "fast path: using PyPI info.version directly"
-            );
+        let selected = if stable_latest {
             latest.clone()
         } else if target == TargetLevel::Newest {
             // Most recently uploaded by date (ISO-8601 sorts chronologically),
@@ -207,36 +220,9 @@ impl PyPiRegistry {
             // `Timsort`'s auxiliary buffer for the same observable ordering.
             // See 0007-analyze.md F2.
             versions.sort_unstable();
-            parse_and_select(&dep.current_req, &versions, target, latest.as_deref())
+            return Ok(PackageVersions::Sorted { latest, versions });
         };
-
-        debug!(
-            package = %dep.name,
-            current = %dep.current_req,
-            selected = ?selected,
-            target = %target,
-            "resolved PyPI version"
-        );
-
-        Ok(ResolvedVersion { latest, selected })
-    }
-
-    /// Resolve versions for a batch of dependencies concurrently.
-    ///
-    /// Delegates the `join_all` pipeline to
-    /// [`dependency_check_updates_core::resolve_batch_concurrent`] so the
-    /// concurrency model — no `tokio::spawn`, no per-dep `JoinHandle` /
-    /// `DependencySpec` clones, source-order preserved — lives in exactly one
-    /// place across every per-dep registry.
-    pub async fn resolve_batch(
-        &self,
-        deps: &[DependencySpec],
-        target: TargetLevel,
-    ) -> Vec<(usize, Result<ResolvedVersion, DcuError>)> {
-        dependency_check_updates_core::resolve_batch_concurrent(deps, |dep| {
-            self.resolve_version(dep, target)
-        })
-        .await
+        Ok(PackageVersions::Fixed(ResolvedVersion { latest, selected }))
     }
 }
 
@@ -259,7 +245,7 @@ mod tests {
     /// (rustls-no-provider) works. Safe to call repeatedly: subsequent installs
     /// no-op because a default provider is already set.
     fn install_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        dependency_check_updates_core::http::install_default_tls_provider();
     }
 
     /// Async fixture: install the crypto provider, then start a fresh
@@ -305,12 +291,59 @@ mod tests {
         assert_eq!(b.unwrap().selected.as_deref(), Some("2.0.1"));
     }
 
+    #[rstest]
+    #[case::http(503, "HTTP 503")]
+    #[case::invalid_json(200, "failed to parse response")]
+    #[tokio::test]
+    async fn resolve_batch_preserves_aliases_in_errors_and_selects_per_pin(
+        #[future] mock_server: MockServer,
+        #[case] status: u16,
+        #[case] expected_detail: &str,
+    ) {
+        let server = mock_server.await;
+        Mock::given(path("/my-package/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "info": {"version": "1.0.1"},
+                "releases": {"1.0.1": [{}], "2.0.0rc2": [{}], "3.0.0rc1": [{}]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/bad-package/json"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("invalid json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let deps = [
+            make_dep("My_Package", ">=1.0.0"),
+            make_dep("Bad_Package", ">=1.0.0"),
+            make_dep("my-package", ">=2.0.0rc1"),
+            make_dep("bad-package", ">=2.0.0"),
+        ];
+        let registry = PyPiRegistry::with_base_url(&server.uri());
+        let results = registry.resolve_batch(&deps, TargetLevel::Latest).await;
+        assert_eq!(results.len(), deps.len());
+        for (i, expected) in [(0, "1.0.1"), (2, "2.0.0rc2")] {
+            assert_eq!(results[i].0, i);
+            let resolved = results[i].1.as_ref().unwrap();
+            assert_eq!(resolved.latest.as_deref(), Some("1.0.1"));
+            assert_eq!(resolved.selected.as_deref(), Some(expected));
+        }
+        for i in [1, 3] {
+            assert_eq!(results[i].0, i);
+            let err = results[i].1.as_ref().unwrap_err();
+            let super::DcuError::RegistryLookup { package, detail } = err else {
+                panic!("unexpected error: {err}");
+            };
+            assert_eq!(package, &deps[i].name);
+            assert!(detail.starts_with(expected_detail), "{detail}");
+        }
+    }
+
     #[test]
     fn normalized_name_converts_underscores_and_case() {
         // PyPI normalizes names: underscores -> hyphens, lowercase
-        let name = "My_Package";
-        let normalized = name.to_lowercase().replace('_', "-");
-        assert_eq!(normalized, "my-package");
+        assert_eq!(super::normalized_name("My_Package"), "my-package");
     }
 
     #[rstest]

@@ -498,6 +498,32 @@ mod tests {
     }
 
     #[test]
+    fn trace_explains_why_a_candidate_was_skipped() {
+        for (current, selected, reason) in [
+            ("^17 || ^18", "19.0.0", "compound version range"),
+            ("^2.0.0", "1.9.0", "not newer than current"),
+            ("3.1", "4.0.0-beta.0", "cannot be safely truncated"),
+        ] {
+            let (deps, resolved) = single(current, selected, selected);
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(log.reopen().unwrap())
+                .finish();
+            let updates =
+                tracing::subscriber::with_default(subscriber, || compute_updates(&deps, &resolved));
+
+            assert!(updates.is_empty());
+            let output = std::fs::read_to_string(log.path()).unwrap();
+            assert!(output.contains(reason), "{output}");
+            assert!(output.contains("package=pkg"), "{output}");
+            assert!(output.contains(&format!("current={current}")), "{output}");
+            assert!(output.contains(&format!("selected={selected}")), "{output}");
+        }
+    }
+
+    #[test]
     fn compute_updates_sets_package_name() {
         let (deps, resolved) = single("^17.0.0", "18.2.0", "18.2.0");
         let updates = compute_updates(&deps, &resolved);

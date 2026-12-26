@@ -1294,7 +1294,7 @@ mod tests {
     fn quoted_repository_and_definition_text_is_not_executable_gradle() {
         let text = "val documentation = \"\"\"\nmaven { url = uri(\"https://fake.example\") }\nval fakeVersion = \"1.0\"\n\"\"\"\n";
         let doc = parse(text, Path::new("build.gradle.kts")).unwrap();
-        assert!(doc.repositories.is_empty());
+        assert_eq!(doc.repositories, Vec::<String>::new());
         assert!(doc.definitions.iter().all(|d| d.key != "fakeVersion"));
         let unclosed =
             "val documentation = \"\"\"\nimplementation(\"g:fake:1.0\")\n// still inside text\n";
@@ -1378,7 +1378,7 @@ maven { url = 'https://fake.invalid' }
         let doc = parse(text, Path::new("build.gradle.kts")).unwrap();
         assert!(doc.entries.is_empty());
         assert!(doc.definitions.is_empty());
-        assert!(doc.repositories.is_empty());
+        assert_eq!(doc.repositories, Vec::<String>::new());
         assert!(
             parse("irrelevant", Path::new("unknown.txt"))
                 .unwrap()
@@ -1448,6 +1448,17 @@ unknown = { unsupported = "1.0" }
         assert!(doc.entries[1..].iter().all(|e| e.reason.is_some()));
         assert_eq!(toml_string_span("'''1.0'''", 0..9, "1.0"), Some(3..6));
         assert!(toml_string_span("x", 0..20, "x").is_none());
+    }
+
+    #[test]
+    fn npm_tool_pin_is_separate_from_node() {
+        let text = "nodejs 22.0.0\nnpm 10.5.1\n";
+        let doc = parse(text, Path::new(".tool-versions")).unwrap();
+        assert_eq!(doc.entries.len(), 2);
+        assert_eq!(doc.entries[0].dep.name, "node");
+        let npm = &doc.entries[1];
+        assert_eq!(npm.dep.name, "npm");
+        assert_eq!(&text[npm.span.clone().unwrap()], "10.5.1");
     }
 
     #[test]
