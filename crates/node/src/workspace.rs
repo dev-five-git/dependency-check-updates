@@ -17,6 +17,27 @@ struct Workspace {
 }
 
 impl Workspace {
+    fn collect_versions(
+        &mut self,
+        candidates: &[PathBuf],
+        selected: &HashMap<&Path, &str>,
+    ) -> Result<(), DcuError> {
+        for path in candidates {
+            if self.contains(path) {
+                let json = parse(path, &read(path, selected)?)?;
+                if let (Some(name), Some(ver)) = (json["name"].as_str(), json["version"].as_str())
+                    && let Ok(version) = Version::parse(ver)
+                {
+                    self.versions
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(version);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn contains(&self, path: &Path) -> bool {
         path.strip_prefix(&self.root)
             .ok()
@@ -54,6 +75,17 @@ fn parse(path: &Path, text: &str) -> Result<Value, DcuError> {
     })
 }
 
+// A command run from a workspace member can still resolve its siblings.
+// Stop at the checkout (including a worktree's .git file) or installation.
+fn ancestor_manifests(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    root.ancestors()
+        .take_while(|dir| !dir.ends_with("node_modules") && !dir.join(".git").exists())
+        .filter_map(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("package.json"))
+        .filter(|path| path.is_file() && !path.is_symlink())
+}
+
 impl NpmWorkspaces {
     /// Reuse deep discovery and existing manifest snapshots. A shallow or
     /// targeted run may need sibling names and versions for context only.
@@ -66,6 +98,9 @@ impl NpmWorkspaces {
         complete: bool,
     ) -> Result<Self, DcuError> {
         let selected: HashMap<_, _> = manifests.into_iter().collect();
+        if selected.is_empty() {
+            return Ok(Self::default());
+        }
         let mut roots: BTreeSet<_> = selected.keys().map(|p| p.to_path_buf()).collect();
         if !complete {
             for path in selected.keys() {
@@ -79,7 +114,8 @@ impl NpmWorkspaces {
         }
         let mut workspaces = Vec::new();
         let mut scopes = Vec::new();
-        for path in roots {
+        let mut scan_root = root.to_owned();
+        for path in roots.into_iter().chain(ancestor_manifests(root)) {
             let text = read(&path, &selected)?;
             if !text.contains("workspaces") && !text.contains("\\u") {
                 continue;
@@ -90,6 +126,8 @@ impl NpmWorkspaces {
                 continue;
             };
             let directory = path.parent().unwrap_or(root);
+            let ancestor = directory != root && root.starts_with(directory);
+            let mut member_scopes = Vec::new();
             let mut patterns = Vec::new();
             for pattern in globs.iter().filter_map(Value::as_str) {
                 let include = !pattern.starts_with('!');
@@ -105,48 +143,56 @@ impl NpmWorkspaces {
                         detail: error.to_string(),
                     })?;
                 patterns.push((glob.compile_matcher(), include));
-                if !complete && include {
+                if (!complete || ancestor) && include {
                     let prefix: PathBuf = pattern
                         .split('/')
                         .take_while(|part| !part.contains(['*', '?', '[', '{']))
                         .collect();
-                    scopes.push(directory.join(prefix));
+                    member_scopes.push(directory.join(prefix));
                 }
             }
-            workspaces.push(Workspace {
+            let workspace = Workspace {
                 root: directory.to_owned(),
                 patterns,
                 versions: HashMap::new(),
-            });
+            };
+            if ancestor {
+                if !selected
+                    .keys()
+                    .any(|path| path.starts_with(root) && workspace.contains(path))
+                {
+                    continue;
+                }
+                // Context only. Never add the ancestor or its other members
+                // to the CLI's list of manifests to resolve or update.
+                directory.clone_into(&mut scan_root);
+                scopes.extend(member_scopes);
+                workspaces.insert(0, workspace);
+                break;
+            }
+            scopes.extend(member_scopes);
+            workspaces.push(workspace);
         }
         if workspaces.is_empty() {
             return Ok(Self::default());
         }
-        let candidates = if complete {
-            selected.keys().map(|p| p.to_path_buf()).collect::<Vec<_>>()
-        } else {
-            Scanner::scan_scoped_checked(root, &scopes)?
-                .into_iter()
-                .filter(|m| m.kind == ManifestKind::PackageJson)
-                .map(|m| m.path)
-                .collect()
-        };
+        let mut candidates = Vec::new();
+        if complete {
+            candidates.extend(selected.keys().map(|p| p.to_path_buf()));
+        }
+        if !scopes.is_empty() {
+            candidates.extend(
+                Scanner::scan_scoped_checked(&scan_root, &scopes)?
+                    .into_iter()
+                    .filter(|m| {
+                        m.kind == ManifestKind::PackageJson
+                            && !(complete && selected.contains_key(m.path.as_path()))
+                    })
+                    .map(|m| m.path),
+            );
+        }
         for workspace in &mut workspaces {
-            for path in &candidates {
-                if workspace.contains(path) {
-                    let json = parse(path, &read(path, &selected)?)?;
-                    if let (Some(name), Some(ver)) =
-                        (json["name"].as_str(), json["version"].as_str())
-                        && let Ok(version) = Version::parse(ver)
-                    {
-                        workspace
-                            .versions
-                            .entry(name.to_owned())
-                            .or_default()
-                            .push(version);
-                    }
-                }
-            }
+            workspace.collect_versions(&candidates, &selected)?;
         }
         Ok(Self(workspaces))
     }

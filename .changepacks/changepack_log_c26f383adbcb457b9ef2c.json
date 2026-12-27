@@ -1,0 +1,10 @@
+{
+  "changes": {
+    "crates/cli/Cargo.toml": "Patch",
+    "crates/node/Cargo.toml": "Patch",
+    "bridge/node/package.json": "Patch",
+    "bridge/python/pyproject.toml": "Patch"
+  },
+  "note": "Keep compatible local npm workspace links when checking dependencies from a member directory.",
+  "date": "2026-12-27T10:46:35.480080Z"
+}
