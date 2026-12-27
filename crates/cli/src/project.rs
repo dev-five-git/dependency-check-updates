@@ -46,6 +46,8 @@ pub(crate) struct Document {
     pub path: PathBuf,
     pub text: String,
     pub entries: Vec<Entry>,
+    /// Extracted alongside packageManager, then moved into the manifest job.
+    pub npm_dependencies: Option<Vec<DependencySpec>>,
     pub checksum: Option<Range<usize>>,
     pub distribution: Option<String>,
     pub applied_plugins: Vec<String>,
@@ -261,6 +263,7 @@ pub(crate) fn parse(text: impl Into<String>, path: &Path) -> Result<Document, Dc
         path: path.to_owned(),
         text: text.into(),
         entries: Vec::new(),
+        npm_dependencies: None,
         definitions: Vec::new(),
         references: Vec::new(),
         repositories: Vec::new(),
@@ -300,23 +303,32 @@ fn outside_strings(text: &str) -> Vec<bool> {
     outside
 }
 
-fn json_depth(text: &str) -> Vec<usize> {
-    let outside = outside_strings(text);
-    let mut depth = 0usize;
-    text.bytes()
-        .enumerate()
-        .map(|(i, b)| {
-            let at = depth;
-            if outside[i] {
-                match b {
-                    b'{' => depth += 1,
-                    b'}' => depth = depth.saturating_sub(1),
-                    _ => {}
+/// Locate one unambiguous, unescaped top-level packageManager declaration.
+/// The JSON is already validated. Track depth only up to matching candidates.
+fn package_manager_span(text: &str, manager: &str) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    let (mut i, mut depth) = (0, 0);
+    let pattern = rx!(r#""packageManager"\s*:\s*"([^"\\]*)""#);
+    let mut span = None;
+    for c in pattern.captures_iter(text).filter(|c| &c[1] == manager) {
+        let start = c.get(0).unwrap().start();
+        while i < start {
+            match bytes[i] {
+                b'"' => {
+                    i = quoted_end(bytes, i);
+                    continue;
                 }
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
             }
-            at
-        })
-        .collect()
+            i += 1;
+        }
+        if depth == 1 && span.replace(c.get(1).unwrap().range()).is_some() {
+            return None;
+        }
+    }
+    span
 }
 
 // Exclude method declarations, member access and calls passed to other
@@ -710,16 +722,7 @@ fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
                 && let Some((name, value)) = manager.split_once('@')
             {
                 if matches!(name, "npm" | "pnpm" | "yarn" | "bun") {
-                    // Exact JSON key and value; never an unrelated string containing packageManager.
-                    let depth = json_depth(&doc.text);
-                    let pattern = rx!(r#""packageManager"\s*:\s*"([^"\\]*)""#);
-                    let captures: Vec<_> = pattern
-                        .captures_iter(&doc.text)
-                        .filter(|c| depth[c.get(0).unwrap().start()] == 1 && &c[1] == manager)
-                        .map(|c| c.get(1).unwrap().range())
-                        .take(2)
-                        .collect();
-                    if let [span] = captures.as_slice() {
+                    if let Some(span) = package_manager_span(&doc.text, manager) {
                         let (version, hash) = value
                             .split_once('+')
                             .map_or((value, None), |(v, h)| (v, Some(h)));
@@ -753,6 +756,8 @@ fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
                     doc.entry(name, value, None, Section::Toolchain);
                 }
             }
+            doc.npm_dependencies =
+                Some(dependency_check_updates_node::dependencies_from_json(json));
         }
         ".nvmrc" | ".node-version" | "rust-toolchain" => {
             let clean = uncomment(&doc.text, false);
@@ -1580,6 +1585,53 @@ unknown = { unsupported = "1.0" }
         assert!(doc.entries[1..].iter().all(|e| e.reason.is_some()));
         assert_eq!(toml_string_span("'''1.0'''", 0..9, "1.0"), Some(3..6));
         assert!(toml_string_span("x", 0..20, "x").is_none());
+    }
+
+    #[test]
+    fn manager_span_skips_nested_duplicates_and_braces_in_escaped_strings() {
+        let text = r#"{
+            "note": "한글 \"} { {",
+            "tools": [{"packageManager":"pnpm@10.2.0"}],
+            "packageManager": "pnpm@10.2.0",
+            "nested": {"packageManager":"pnpm@10.2.0"}
+        }"#;
+        let span = package_manager_span(text, "pnpm@10.2.0").unwrap();
+        assert_eq!(span.start, text.find(r#": "pnpm"#).unwrap() + 3);
+        assert_eq!(&text[span], "pnpm@10.2.0");
+        let duplicate = r#"{"packageManager":"npm@9", "packageManager":"npm@9"}"#;
+        assert_eq!(package_manager_span(duplicate, "npm@9"), None);
+    }
+
+    #[test]
+    fn package_dependencies_and_manager_share_one_document_without_mixing_sections() {
+        let text = r#"{
+            "devDependencies": {"pnpm":"3.0.0"},
+            "packageManager": "pnpm@10.2.0",
+            "dependencies": {"z":"^1.0.0","ignored":"workspace:*","\u0070npm":"2.0.0"},
+            "peerDependencies": {"z":">=1"},
+            "optionalDependencies": {"local":"../lib.tgz","other":false,"x":"1.2.3"}
+        }"#;
+        let doc = parse(text, Path::new("package.json")).unwrap();
+        let package = doc.npm_dependencies.as_ref().unwrap();
+        let rows: Vec<_> = package
+            .iter()
+            .map(|d| (d.name.as_str(), d.current_req.as_str(), d.section))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("z", "^1.0.0", Section::Dependencies),
+                ("pnpm", "2.0.0", Section::Dependencies),
+                ("pnpm", "3.0.0", Section::DevDependencies),
+                ("z", ">=1", Section::PeerDependencies),
+                ("x", "1.2.3", Section::OptionalDependencies),
+            ]
+        );
+        let tools = doc.dependencies();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "pnpm");
+        assert_eq!(tools[0].current_req, "10.2.0");
+        assert_eq!(tools[0].section, Section::Toolchain);
     }
 
     #[test]

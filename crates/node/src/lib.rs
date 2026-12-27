@@ -16,6 +16,7 @@ use dependency_check_updates_core::manifest::{ManifestHandler, ParsedManifest};
 use dependency_check_updates_core::{DcuError, ManifestKind, ManifestRef, PlannedUpdate};
 
 use parser::PackageJsonManifest;
+pub use parser::dependencies_from_json;
 use patcher::JsonPatcher;
 pub use registry::NpmRegistry;
 pub use workspace::NpmWorkspaces;
