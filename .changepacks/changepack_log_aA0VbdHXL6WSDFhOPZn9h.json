@@ -3,6 +3,7 @@
     "crates/cli/Cargo.toml": "Patch",
     "crates/node/Cargo.toml": "Patch",
     "crates/rust/Cargo.toml": "Patch",
+    "crates/python/Cargo.toml": "Patch",
     "crates/github/Cargo.toml": "Patch",
     "crates/docker/Cargo.toml": "Patch",
     "bridge/node/package.json": "Patch",

@@ -319,6 +319,14 @@ fn json_depth(text: &str) -> Vec<usize> {
         .collect()
 }
 
+// Exclude method declarations, member access and calls passed to other
+// functions, e.g. println(api("org:demo:1.0")). Only direct DSL statements
+// can supply an unambiguous version here.
+fn dependency_statement(text: &str, offset: usize) -> bool {
+    let prefix = text[..offset].trim_end_matches([' ', '\t']);
+    prefix.is_empty() || prefix.ends_with(['\n', '\r', '{', ';'])
+}
+
 /// Only rewrite a complete argument. A method call or interpolation after a
 /// literal can change its meaning before Gradle sees the dependency.
 fn literal_ends_here(rest: &str, parenthesized: bool, plugin: bool) -> bool {
@@ -436,6 +444,9 @@ fn parse_gradle(doc: &mut Document) {
             continue;
         }
         let m = c.get(2).unwrap();
+        if !literal_ends_here(&clean[c.get(0).unwrap().end()..], false, false) {
+            continue;
+        }
         doc.definitions.push(Definition {
             key: c[1].to_owned(),
             value: m.as_str().to_owned(),
@@ -458,7 +469,7 @@ fn parse_gradle(doc: &mut Document) {
     // Literal Maven notation in dependency calls, not arbitrary quoted prose.
     let mut recognized = std::collections::HashSet::new();
     for c in rx!(r"(?m)\b(?:classpath|\w*[Ii]mplementation|implementation|api|compileOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*(?:\(\s*)?libs\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)?\s*;?\s*$").captures_iter(&clean) {
-        if outside[c.get(0).unwrap().start()] {
+        if outside[c.get(0).unwrap().start()] && dependency_statement(&clean, c.get(0).unwrap().start()) {
             recognized.insert(c.get(0).unwrap().start());
             doc.catalog_uses.push((c[1].to_owned(), Section::Maven, false));
         }
@@ -475,7 +486,7 @@ fn parse_gradle(doc: &mut Document) {
         }
     }
     for c in rx!(r#"\b(?:classpath|\w*[Ii]mplementation|implementation|api|\w*[Cc]ompileOnly|compileOnly|\w*[Rr]untimeOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*(?:\(\s*)?["']([^"'\r\n]+)["']"#).captures_iter(&clean) {
-        if !outside[c.get(0).unwrap().start()] { continue; }
+        if !outside[c.get(0).unwrap().start()] || !dependency_statement(&clean, c.get(0).unwrap().start()) { continue; }
         recognized.insert(c.get(0).unwrap().start());
         let m=c.get(1).unwrap();
         let parts:Vec<_>=m.as_str().split(':').collect();
@@ -488,7 +499,7 @@ fn parse_gradle(doc: &mut Document) {
         else { doc.entry(&name,version,Some(m.end()-version.len()..m.end()),Section::Maven); }
     }
     for c in rx!(r"\b(classpath|\w*[Ii]mplementation|implementation|api|compileOnly|runtimeOnly|annotationProcessor|kapt|ksp)\s*\(\s*([^\r\n]+)").captures_iter(&clean) {
-        if !outside[c.get(0).unwrap().start()] || recognized.contains(&c.get(0).unwrap().start()) {continue;}
+        if !outside[c.get(0).unwrap().start()] || !dependency_statement(&clean, c.get(0).unwrap().start()) || recognized.contains(&c.get(0).unwrap().start()) {continue;}
         doc.entry(&format!("gradle.{}",&c[1]),c[2].trim(),None,Section::Maven);
     }
     for c in rx!(r#"\bid\s*(?:\(\s*)?["']([^"']+)["']\s*\)?\s*version\s*(?:\(\s*)?(?:["']([^"']+)["']|([A-Za-z_]\w*))"#).captures_iter(&clean) {
@@ -1488,6 +1499,10 @@ maven { url = 'https://fake.invalid' }
     #[test]
     fn computed_maven_and_plugin_arguments_never_offer_a_writable_span() {
         let text = r#"
+extra["fake"] = "1.0".replace("1", "2")
+fun api(x: String): String = x
+println(api("sample:lib:1.0.0"))
+other.implementation("sample:lib:1.0.0")
 implementation("sample:lib:1.0.0".replace("1.0", "2.0"))
 implementation("sample:lib:1.0.0"
     .format("2.0"))
@@ -1497,6 +1512,7 @@ implementation("safe:example:1.0") { exclude(group = "org") }
 id("good.plugin") version "1.0" apply false
 "#;
         let doc = parse(text, Path::new("build.gradle.kts")).unwrap();
+        assert!(doc.definitions.is_empty());
         assert_eq!(doc.entries.len(), 6);
         for entry in &doc.entries {
             let dynamic = !matches!(entry.dep.name.as_str(), "safe:example" | "good.plugin");

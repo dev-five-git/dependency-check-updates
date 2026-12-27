@@ -100,7 +100,7 @@ DCU checks versioned entries in `[build-system].requires` in `pyproject.toml` ag
 
 For Python build, project, optional and dependency-group requirements, `-u` updates single `>=`, `~=` and `==` constraints while retaining extras and environment markers. Exact pins use the full release selected by PyPI. For example, if `2.1.3` is selected, `backend==1.2` becomes `backend==2.1.3` and `backend~=1.2` becomes `backend~=2.1`.
 
-DCU reports `>`, `<`, `<=`, `!=` and compound constraints such as `maturin>=1.17.1,<2.0` without rewriting them. Build requirements with bare names, wildcard pins and direct URLs are skipped, as is `build-backend`. Poetry dependency tables also support bare version pins and the `^` and `~` operators.
+DCU preserves `>`, `<`, `<=`, `!=`, wildcard pins such as `setuptools==40.*` and compound constraints such as `maturin>=1.17.1,<2.0`. If a preserved constraint excludes the selected release, DCU reports it as `blocked` and explains why. Build requirements with bare names, unbounded wildcards and direct URLs are skipped, as is `build-backend`. Poetry dependency tables also support bare version pins and the `^` and `~` operators.
 
 ### Android and Gradle
 

@@ -1137,15 +1137,28 @@ pub(crate) fn source_entry<'a>(job: &ManifestJob<'a>, index: usize) -> Option<&'
 }
 
 fn outside_python_range(kind: ManifestKind, requirement: &str, selected: Option<&str>) -> bool {
+    use pep440_rs::{Operator, Version, VersionSpecifiers};
+
     kind == ManifestKind::PyProjectToml
-        && requirement.contains(',')
-        && requirement
-            .parse::<pep440_rs::VersionSpecifiers>()
-            .is_ok_and(|range| {
-                selected
-                    .and_then(|v| v.parse::<pep440_rs::Version>().ok())
+        && requirement.parse::<VersionSpecifiers>().is_ok_and(|range| {
+            // Keep newer exact pins and lower bounds current when a downgrade is skipped.
+            let preserved = range.len() > 1
+                || range.iter().any(|spec| {
+                    matches!(
+                        spec.operator(),
+                        Operator::LessThan
+                            | Operator::LessThanEqual
+                            | Operator::GreaterThan
+                            | Operator::NotEqual
+                            | Operator::NotEqualStar
+                            | Operator::EqualStar
+                    )
+                });
+            preserved
+                && selected
+                    .and_then(|v| v.parse::<Version>().ok())
                     .is_some_and(|version| !range.contains(&version))
-            })
+        })
 }
 
 pub(crate) fn report_rows(
@@ -1158,6 +1171,7 @@ pub(crate) fn report_rows(
 ) -> Vec<ProjectRow> {
     // Results are in declaration order but may have gaps. Plans can be
     // filtered or reordered by compatibility checks, so index those by pin.
+    let kind = job.manifest_ref.kind;
     let mut results = resolved.iter().peekable();
     let mut planned = std::collections::HashMap::with_capacity(updates.len());
     for update in updates {
@@ -1206,10 +1220,10 @@ pub(crate) fn report_rows(
                 reason = Some("no candidate for requested target".into());
             }
             if status == Status::Current
-                && outside_python_range(job.manifest_ref.kind, &dep.current_req, selected.as_deref())
+                && outside_python_range(kind, &dep.current_req, selected.as_deref())
             {
                 status = Status::Blocked;
-                reason = Some("selected version is outside the compound Python requirement. Automatic rewrite skipped".into());
+                reason = Some("selected version is outside the Python requirement".into());
             }
             let compatibility = compatibility.filter(|_| {
                 project_section(dep.section) && crate::compatibility::related(&dep.name)
@@ -1707,26 +1721,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn python_compound_bounds_explain_why_latest_cannot_be_written() {
+    async fn python_preserved_bounds_only_block_excluded_releases() {
         use crate::tool_registry::Endpoints;
         use clap::Parser;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
         dependency_check_updates_core::http::install_default_tls_provider();
         let server = MockServer::start().await;
-        Mock::given(path("/requests/json"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"info":{"version":"2.34.2"}})),
-            )
-            .mount(&server)
-            .await;
+        for (package, version) in [
+            ("requests", "2.34.2"),
+            ("setuptools", "80.0.1"),
+            ("ruff", "0.14.0"),
+        ] {
+            Mock::given(path(format!("/{package}/json")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"info":{"version":version}})),
+                )
+                .mount(&server)
+                .await;
+        }
         let registry = ToolRegistry::with_endpoints(Endpoints {
             pypi: server.uri(),
             ..Endpoints::default()
         });
         let temp = tempfile::tempdir().unwrap();
         let pyproject = temp.path().join("pyproject.toml");
-        let text = "[project]\ndependencies=['requests>=2.0,<2.1','requests>=2.0,<3.0']\n";
+        let text = concat!(
+            "[build-system]\nrequires=['setuptools==40.*','setuptools!=80.*','setuptools==80.*','setuptools!=40.*']\n",
+            "[project]\ndependencies=['requests>=2.0,<2.1','requests>=2.0,<3.0',",
+            "'requests!=2.34.2','requests!=2.34.1','requests==3.0','requests>=3.0','requests~=3.0',",
+            "'ruff<0.1','ruff<=0.14','ruff>0.14','ruff<0.15']\n",
+        );
         std::fs::write(&pyproject, text).unwrap();
         let cli = Cli::parse_from([
             "dcu",
@@ -1740,14 +1765,38 @@ mod tests {
             .unwrap();
         assert!(report.incomplete());
         let json = report.json(cli.format).unwrap();
-        assert_eq!(json["items"][0]["status"], "blocked");
-        assert!(
-            json["items"][0]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("outside")
-        );
-        assert_eq!(json["items"][1]["status"], "current");
+        let items = json["items"].as_array().unwrap();
+        let blocked = [
+            "==40.*",
+            "!=80.*",
+            ">=2.0,<2.1",
+            "!=2.34.2",
+            "<0.1",
+            ">0.14",
+        ];
+        let current = [
+            "==80.*",
+            "!=40.*",
+            ">=2.0,<3.0",
+            "!=2.34.1",
+            "==3.0",
+            ">=3.0",
+            "~=3.0",
+            "<=0.14",
+            "<0.15",
+        ];
+        assert_eq!(items.len(), blocked.len() + current.len());
+        for row in items {
+            let req = row["from"].as_str().unwrap();
+            if blocked.contains(&req) {
+                assert_eq!(row["status"], "blocked", "{req}");
+                assert!(row["reason"].as_str().unwrap().contains("outside"));
+            } else {
+                assert!(current.contains(&req));
+                assert_eq!(row["status"], "current", "{req}");
+            }
+            assert!(row["to"].is_null());
+        }
         assert_eq!(std::fs::read_to_string(pyproject).unwrap(), text);
     }
 
