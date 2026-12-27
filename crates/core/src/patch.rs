@@ -14,7 +14,7 @@
 /// A patch: replace bytes `[start..end)` with `new_value`.
 ///
 /// `start` and `end` are byte offsets into the original text and must lie on
-/// `char` boundaries for `String::replace_range` to accept them.
+/// `char` boundaries so the original text can be sliced safely.
 #[derive(Debug, Clone)]
 pub struct Patch {
     /// Inclusive byte offset of the first byte to replace.
@@ -37,8 +37,8 @@ pub enum PatchError {
 
 /// Apply raw byte-range patches to `original`.
 ///
-/// Patches are applied from highest to lowest byte offset so each replacement
-/// leaves the offsets of later (i.e. earlier-in-the-list) patches intact.
+/// Copy unchanged spans and replacements in source order. Each offset refers
+/// to the original input, even if previous replacements changed the length.
 ///
 /// # Errors
 ///
@@ -50,12 +50,8 @@ pub fn apply_byte_patches(original: &str, patches: &[Patch]) -> Result<String, P
     }
 
     let mut sorted: Vec<&Patch> = patches.iter().collect();
-    // Unstable sort is safe here: two patches with the same `start` are
-    // necessarily overlapping (every patch has `end > start`), so the
-    // immediately-following overlap check rejects the only case where
-    // stable-vs-unstable ordering would be observable. The stable sort's
-    // auxiliary-array allocation and slightly larger constant factor buy
-    // nothing in that scenario.
+    // Keep the original descending order for overlap checks. Reverse it
+    // when copying so insertions retain their previous ordering.
     sorted.sort_unstable_by_key(|p| std::cmp::Reverse(p.start));
 
     for window in sorted.windows(2) {
@@ -66,10 +62,18 @@ pub fn apply_byte_patches(original: &str, patches: &[Patch]) -> Result<String, P
         }
     }
 
-    let mut result = original.to_owned();
-    for patch in &sorted {
-        result.replace_range(patch.start..patch.end, &patch.new_value);
+    // Moving the entire suffix for each length-changing patch is quadratic.
+    let output_len = sorted.iter().fold(original.len(), |len, patch| {
+        len - (patch.end - patch.start) + patch.new_value.len()
+    });
+    let mut result = String::with_capacity(output_len);
+    let mut cursor = 0;
+    for patch in sorted.iter().rev() {
+        result.push_str(&original[cursor..patch.start]);
+        result.push_str(&patch.new_value);
+        cursor = patch.end;
     }
+    result.push_str(&original[cursor..]);
     Ok(result)
 }
 
@@ -97,9 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_disjoint_patches_apply_back_to_front() {
-        // Length-changing patches in arbitrary order: the descending
-        // application order preserves the lower-offset patch's positions.
+    fn multiple_disjoint_patches_keep_original_offsets() {
         let text = "a-bb-ccc";
         let patches = vec![
             Patch {
@@ -120,6 +122,24 @@ mod tests {
         ];
         let result = apply_byte_patches(text, &patches).unwrap();
         assert_eq!(result, "AAAA-BB-C");
+    }
+
+    #[test]
+    fn touching_utf8_edits_preserve_insertions_and_deletions() {
+        let text = "αβ-🦀";
+        let patch = |start, end, value: &str| Patch {
+            start,
+            end,
+            new_value: value.into(),
+        };
+        let edits = [
+            patch(text.len(), text.len(), "!"),
+            patch(2, 4, ""),
+            patch(0, 2, "first"),
+            patch(4, 5, " → "),
+        ];
+        assert_eq!(apply_byte_patches(text, &edits).unwrap(), "first → 🦀!");
+        assert_eq!(apply_byte_patches("", &[patch(0, 0, "a")]).unwrap(), "a");
     }
 
     #[test]
