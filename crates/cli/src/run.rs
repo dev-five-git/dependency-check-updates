@@ -1721,6 +1721,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn npm_ancestor_members_are_read_only_and_stop_at_repository_boundaries() {
+        use crate::tool_registry::Endpoints;
+        use clap::Parser;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        Mock::given(path("/local"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"dist-tags":{"latest":"7.0.0"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            npm: server.uri(),
+            ..Endpoints::default()
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let app = root.join("packages/app");
+        let local = root.join("packages/local");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        // A closer package.json that doesn't list the app must not claim it.
+        std::fs::write(
+            root.join("packages/package.json"),
+            r#"{"workspaces":["other/*"]}"#,
+        )
+        .unwrap();
+        let root_text = r#"{"workspaces":["packages/*"],"dependencies":{"other":"1.0.0"}}"#;
+        let local_text = r#"{"name":"local","version":"1.0.0","dependencies":{"other":"1.0.0"}}"#;
+        let app_text = r#"{"name":"app","dependencies":{"local":"1.0.0"}}"#;
+        std::fs::write(root.join("package.json"), root_text).unwrap();
+        std::fs::write(local.join("package.json"), local_text).unwrap();
+        std::fs::write(app.join("package.json"), app_text).unwrap();
+        for args in [
+            vec!["dcu", "-u"],
+            vec!["dcu", "-d", "-u"],
+            vec!["dcu", "--manifest", "package.json", "-u"],
+        ] {
+            let report = execute_at(&Cli::parse_from(args), &app, &registry, false)
+                .await
+                .unwrap();
+            assert!(!report.incomplete());
+            assert_eq!(report.summary().checked, 0);
+            assert_eq!(
+                std::fs::read_to_string(app.join("package.json")).unwrap(),
+                app_text
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("package.json")).unwrap(),
+            root_text
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("package.json")).unwrap(),
+            local_text
+        );
+
+        // A nested checkout has its own context, including linked worktrees.
+        std::fs::write(app.join(".git"), "gitdir: elsewhere").unwrap();
+        let report = execute_at(&Cli::parse_from(["dcu"]), &app, &registry, false)
+            .await
+            .unwrap();
+        assert_eq!(report.summary().updates, 1);
+    }
+
+    #[tokio::test]
     async fn python_preserved_bounds_only_block_excluded_releases() {
         use crate::tool_registry::Endpoints;
         use clap::Parser;
