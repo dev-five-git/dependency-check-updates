@@ -1,6 +1,6 @@
 [package]
 name = "dependency-check-updates-docker"
-version = "0.3.2"
+version = "0.3.3"
 description = "Container image support (Dockerfile, Docker Compose) for dependency-check-updates"
 edition.workspace = true
 rust-version.workspace = true
