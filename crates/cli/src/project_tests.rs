@@ -1460,6 +1460,82 @@ async fn workspace_batches_preserve_manifest_order_sections_and_failures() {
 }
 
 #[tokio::test]
+async fn python_filters_patch_only_the_requested_spelling_with_shared_pins() {
+    dependency_check_updates_core::http::install_default_tls_provider();
+    let server = MockServer::start().await;
+    metadata(&server, "/wheel/json", r#"{"info":{"version":"2.1.3"}}"#).await;
+    let registry = ToolRegistry::with_endpoints(Endpoints {
+        pypi: server.uri(),
+        ..Endpoints::default()
+    });
+    let text = concat!(
+        "[build-system]\nrequires = [\n",
+        "    \"Wheel==0.30; python_version < '3.9'\",\n",
+        "    \"wheel==0.30; python_version >= '3.9'\",\n",
+        "]\n",
+    );
+    for args in [
+        vec!["dcu", "-u", "wheel"],
+        vec!["dcu", "-u", "--reject", "Wheel"],
+    ] {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "pyproject.toml", text);
+        let cli = Cli::parse_from(args);
+        execute_at(&cli, tmp.path(), &registry, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            read(tmp.path(), "pyproject.toml"),
+            text.replace("wheel==0.30", "wheel==2.1.3")
+        );
+    }
+}
+
+#[tokio::test]
+async fn python_parenthesized_pins_preserve_format_and_share_normalized_lookups() {
+    dependency_check_updates_core::http::install_default_tls_provider();
+    let server = MockServer::start().await;
+    Mock::given(path("/my-package/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"info":{"version":"2.1.3"}}"#))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let registry = ToolRegistry::with_endpoints(Endpoints {
+        pypi: server.uri(),
+        ..Endpoints::default()
+    });
+    let text = concat!(
+        "[build-system]\r\nrequires = [\r\n",
+        "    \"My.Package[extra]  ( == v1.0  ) ; python_version >= '3.9'\", # keep\r\n",
+        "    \"my--package (>=1.0,<2.0)\",\r\n",
+        "]\r\n",
+        "[project]\r\ndependencies = [\"my_._package (>=V1.0)\"]\r\n",
+        "[dependency-groups]\r\ntest = [\"my-package~=v1.0\"]\r\n",
+    );
+    let tmp = TempDir::new().unwrap();
+    write(tmp.path(), "pyproject.toml", text);
+    let cli = Cli::parse_from([
+        "dcu",
+        "-u",
+        "--fail-on-incomplete",
+        "--format",
+        "json-report",
+    ]);
+    let report = execute_at(&cli, tmp.path(), &registry, false)
+        .await
+        .unwrap();
+    let json = report.json(cli.format).unwrap();
+    assert_eq!(json["summary"]["checked"], 4);
+    assert_eq!(json["summary"]["updated"], 3);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let expected = text
+        .replace("== v1.0", "== v2.1.3")
+        .replace(">=V1.0", ">=V2.1")
+        .replace("~=v1.0", "~=v2.1");
+    assert_eq!(read(tmp.path(), "pyproject.toml"), expected);
+}
+
+#[tokio::test]
 async fn python_only_rewrites_safe_constraints_and_keeps_exact_release_pins() {
     dependency_check_updates_core::http::install_default_tls_provider();
     let server = MockServer::start().await;

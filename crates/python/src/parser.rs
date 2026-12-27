@@ -270,15 +270,13 @@ fn collect_poetry_table(
 ///
 /// Returns `true` if a match was found (caller should stop searching).
 fn apply_to_pep508_array(arr: &mut toml_edit::Array, update: &PlannedUpdate) -> bool {
-    let update_name_norm = normalize_pep503(&update.name);
     for item in arr.iter_mut() {
         let Some(spec_str) = item.as_str() else {
             continue;
         };
-        if !spec_name_matches_normalized(spec_str, &update_name_norm) {
-            continue;
-        }
-        let Some(new_spec) = replace_version_in_pep508(spec_str, &update.from, &update.to) else {
+        let Some(new_spec) =
+            replace_version_in_pep508(spec_str, &update.name, &update.from, &update.to)
+        else {
             continue;
         };
         // Preserve the element's surrounding decor (leading newline +
@@ -314,12 +312,17 @@ fn split_pep508_name(spec: &str) -> (&str, &str) {
 fn pep508_constraint(rest: &str) -> &str {
     // Markers may contain brackets of their own. Split before reading extras.
     let rest = rest.split(';').next().unwrap_or("").trim();
-    if rest.starts_with('[') {
+    let constraint = if rest.starts_with('[') {
         rest.split_once(']')
             .map_or("", |(_, constraint)| constraint.trim())
     } else {
         rest
-    }
+    };
+    // PEP 508 also accepts a parenthesized version specifier list.
+    constraint
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .map_or(constraint, str::trim)
 }
 
 /// Parse a versioned PEP 508 dependency such as `requests[security]>=2.28.0`.
@@ -352,39 +355,17 @@ fn parse_pep508_spec(spec: &str, section: DependencySection) -> Option<Dependenc
     })
 }
 
-/// Check if a PEP 508 spec string matches a given package name.
-///
-/// Test-only convenience wrapper over [`spec_name_matches_normalized`];
-/// production call sites normalize the name once outside their loops.
-#[cfg(test)]
-fn spec_str_matches_name(spec: &str, name: &str) -> bool {
-    spec_name_matches_normalized(spec, &normalize_pep503(name))
-}
-
-/// Check if a PEP 508 spec string matches an already-PEP-503-normalized name.
-///
-/// Callers that compare one name against many specs should normalize the name
-/// once and use this directly, avoiding a loop-invariant allocation per spec.
-fn spec_name_matches_normalized(spec: &str, normalized_name: &str) -> bool {
-    let (spec_name, _) = split_pep508_name(spec);
-
-    // PEP 503 normalized comparison (case-insensitive, treat - _ . as equivalent)
-    normalize_pep503(spec_name) == normalized_name
-}
-
-fn normalize_pep503(name: &str) -> String {
-    name.to_lowercase().replace(['-', '.'], "_")
-}
-
-/// Keep extras, whitespace and markers exactly as declared.
-fn replace_version_in_pep508(spec: &str, from: &str, to: &str) -> Option<String> {
-    let (_, rest) = split_pep508_name(spec);
-    if pep508_constraint(rest) != from {
+/// Match the spelling selected by the CLI filter. Two distinct declarations
+/// may share a `PyPI` lookup and pin but have different environment markers.
+fn replace_version_in_pep508(spec: &str, name: &str, from: &str, to: &str) -> Option<String> {
+    let (declared_name, rest) = split_pep508_name(spec);
+    if declared_name != name || pep508_constraint(rest) != from {
         return None;
     }
-    let end = spec.split(';').next().unwrap_or("").trim_end().len();
+    // The constraint is the last token before any closing parenthesis and marker.
+    let start = spec.split(';').next()?.rfind(from)?;
     let mut next = spec.to_owned();
-    next.replace_range(end - from.len()..end, to);
+    next.replace_range(start..start + from.len(), to);
     Some(next)
 }
 
@@ -503,31 +484,29 @@ mod tests {
         #[case] new_version: &str,
         #[case] expected: &str,
     ) {
-        let (_, rest) = split_pep508_name(spec);
+        let (name, rest) = split_pep508_name(spec);
         assert_eq!(
-            replace_version_in_pep508(spec, pep508_constraint(rest), new_version).as_deref(),
+            replace_version_in_pep508(spec, name, pep508_constraint(rest), new_version).as_deref(),
             Some(expected)
         );
     }
 
     #[rstest]
-    #[case::dash_to_underscore("My-Package", "my_package")]
-    #[case::dot_to_underscore("my.package", "my_package")]
-    #[case::lowercase("MY_PACKAGE", "my_package")]
-    fn normalize_pep503_cases(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(normalize_pep503(input), expected);
-    }
-
-    #[rstest]
-    #[case::dash_underscore_equivalence("My-Package>=1.0", "my_package", true)]
-    #[case::dot_dash_equivalence("my.package>=1.0", "my-package", true)]
-    #[case::different_name("other>=1.0", "my-package", false)]
-    fn spec_str_matches_name_cases(#[case] spec: &str, #[case] name: &str, #[case] expected: bool) {
-        assert_eq!(spec_str_matches_name(spec, name), expected);
+    #[case::spelling("My-Package>=1.0", "my_package")]
+    #[case::separator("my.package>=1.0", "my-package")]
+    #[case::different_name("other>=1.0", "my-package")]
+    fn does_not_patch_other_declarations(#[case] spec: &str, #[case] name: &str) {
+        assert!(replace_version_in_pep508(spec, name, ">=1.0", ">=2.0").is_none());
     }
 
     #[rstest]
     #[case::with_extras("requests[security]>=2.28.0", "requests", ">=2.28.0")]
+    #[case::parentheses("wheel ( >=0.35 )", "wheel", ">=0.35")]
+    #[case::compound(
+        "wheel[extra] (>=0.35, <1); python_version > '3'",
+        "wheel",
+        ">=0.35, <1"
+    )]
     #[case::with_markers("pywin32>=300; sys_platform == 'win32'", "pywin32", ">=300")]
     fn parse_pep508_spec_with_constraint_cases(
         #[case] spec: &str,

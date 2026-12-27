@@ -1,5 +1,6 @@
 //! `PyPI` registry client for looking up Python package versions.
 
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -56,8 +57,27 @@ fn is_usable_release(files: &[PyPiFile]) -> bool {
     files.iter().any(|f| !f.yanked)
 }
 
-fn normalized_name(name: &str) -> String {
-    name.to_lowercase().replace('_', "-")
+/// PEP 503 groups each run of dots, underscores and hyphens into one hyphen.
+/// Use the same key for batching and the request URL, retaining names in reports.
+fn normalized_name(name: &str) -> Cow<'_, str> {
+    if !name
+        .bytes()
+        .any(|b| b.is_ascii_uppercase() || matches!(b, b'.' | b'_'))
+        && !name.contains("--")
+    {
+        return Cow::Borrowed(name);
+    }
+    let mut normalized = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !normalized.ends_with('-') {
+                normalized.push('-');
+            }
+        } else {
+            normalized.push(ch.to_ascii_lowercase());
+        }
+    }
+    Cow::Owned(normalized)
 }
 
 impl PyPiRegistry {
@@ -281,7 +301,7 @@ mod tests {
         let cache = dependency_check_updates_core::MetadataCache::new();
         let one = PyPiRegistry::with_cache(&server.uri(), cache.clone());
         let two = PyPiRegistry::with_cache(&server.uri(), cache);
-        let first = make_dep("My_Package", "1.0.0");
+        let first = make_dep("My._-Package", "1.0.0");
         let second = make_dep("my-package", "2.0.0");
         let (a, b) = tokio::join!(
             one.resolve_version(&first, TargetLevel::Patch),
@@ -316,8 +336,8 @@ mod tests {
             .await;
         let deps = [
             make_dep("My_Package", ">=1.0.0"),
-            make_dep("Bad_Package", ">=1.0.0"),
-            make_dep("my-package", ">=2.0.0rc1"),
+            make_dep("Bad..Package", ">=1.0.0"),
+            make_dep("my.-package", ">=2.0.0rc1"),
             make_dep("bad-package", ">=2.0.0"),
         ];
         let registry = PyPiRegistry::with_base_url(&server.uri());
@@ -340,10 +360,22 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case("My_Package")]
+    #[case("MY-PACKAGE")]
+    #[case("my.package")]
+    #[case("my--package")]
+    #[case("my-_.package")]
+    fn normalized_name_follows_pep503(#[case] name: &str) {
+        assert_eq!(super::normalized_name(name), "my-package");
+    }
+
     #[test]
-    fn normalized_name_converts_underscores_and_case() {
-        // PyPI normalizes names: underscores -> hyphens, lowercase
-        assert_eq!(super::normalized_name("My_Package"), "my-package");
+    fn normalized_name_borrows_canonical_spelling() {
+        assert!(matches!(
+            super::normalized_name("my-package"),
+            std::borrow::Cow::Borrowed("my-package")
+        ));
     }
 
     #[rstest]
