@@ -1,0 +1,13 @@
+{
+  "changes": {
+    "crates/cli/Cargo.toml": "Patch",
+    "crates/node/Cargo.toml": "Patch",
+    "crates/rust/Cargo.toml": "Patch",
+    "crates/github/Cargo.toml": "Patch",
+    "crates/docker/Cargo.toml": "Patch",
+    "bridge/node/package.json": "Patch",
+    "bridge/python/pyproject.toml": "Patch"
+  },
+  "note": "Preserve local workspaces and version constraints, patch only actual dependency fields, report excluded Python versions, and detect Node and Bun on Windows.",
+  "date": "2026-12-27T10:12:25.643292Z"
+}

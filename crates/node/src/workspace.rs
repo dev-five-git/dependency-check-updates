@@ -1,0 +1,219 @@
+//! npm workspaces can link a sibling through an ordinary semver requirement.
+//! Keep such edges local without treating every same-named package as local.
+
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use dependency_check_updates_core::{DcuError, DependencySpec, ManifestKind, Scanner};
+use globset::{GlobBuilder, GlobMatcher};
+use node_semver::{Range, Version};
+use serde_json::Value;
+
+struct Workspace {
+    root: PathBuf,
+    patterns: Vec<(GlobMatcher, bool)>,
+    versions: HashMap<String, Vec<Version>>,
+}
+
+impl Workspace {
+    fn contains(&self, path: &Path) -> bool {
+        path.strip_prefix(&self.root)
+            .ok()
+            .and_then(Path::parent)
+            .is_some_and(|relative| {
+                self.patterns
+                    .iter()
+                    .rev()
+                    .find(|(glob, _)| glob.is_match(relative))
+                    .is_some_and(|(_, include)| *include)
+            })
+    }
+}
+
+/// Local npm packages available to the manifests selected for this invocation.
+#[derive(Default)]
+pub struct NpmWorkspaces(Vec<Workspace>);
+
+fn read<'a>(path: &Path, selected: &HashMap<&Path, &'a str>) -> Result<Cow<'a, str>, DcuError> {
+    if let Some(text) = selected.get(path) {
+        return Ok(Cow::Borrowed(text));
+    }
+    std::fs::read_to_string(path)
+        .map(Cow::Owned)
+        .map_err(|source| DcuError::Io {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+fn parse(path: &Path, text: &str) -> Result<Value, DcuError> {
+    serde_json::from_str(text).map_err(|e| DcuError::ManifestParse {
+        path: path.to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+impl NpmWorkspaces {
+    /// Reuse deep discovery and existing manifest snapshots. A shallow or
+    /// targeted run may need sibling names and versions for context only.
+    ///
+    /// # Errors
+    /// Returns errors reading member manifests or parsing workspace patterns.
+    pub fn discover<'a>(
+        root: &Path,
+        manifests: impl IntoIterator<Item = (&'a Path, &'a str)>,
+        complete: bool,
+    ) -> Result<Self, DcuError> {
+        let selected: HashMap<_, _> = manifests.into_iter().collect();
+        let mut roots: BTreeSet<_> = selected.keys().map(|p| p.to_path_buf()).collect();
+        if !complete {
+            for path in selected.keys() {
+                for dir in path.ancestors().skip(2).take_while(|p| p.starts_with(root)) {
+                    let ancestor = dir.join("package.json");
+                    if ancestor.is_file() {
+                        roots.insert(ancestor);
+                    }
+                }
+            }
+        }
+        let mut workspaces = Vec::new();
+        let mut scopes = Vec::new();
+        for path in roots {
+            let text = read(&path, &selected)?;
+            if !text.contains("workspaces") && !text.contains("\\u") {
+                continue;
+            }
+            let json = parse(&path, &text)?;
+            let config = &json["workspaces"];
+            let Some(globs) = config.as_array().or_else(|| config["packages"].as_array()) else {
+                continue;
+            };
+            let directory = path.parent().unwrap_or(root);
+            let mut patterns = Vec::new();
+            for pattern in globs.iter().filter_map(Value::as_str) {
+                let include = !pattern.starts_with('!');
+                let pattern = pattern
+                    .trim_start_matches('!')
+                    .trim_start_matches("./")
+                    .trim_end_matches('/');
+                let glob = GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|error| DcuError::ManifestParse {
+                        path: path.clone(),
+                        detail: error.to_string(),
+                    })?;
+                patterns.push((glob.compile_matcher(), include));
+                if !complete && include {
+                    let prefix: PathBuf = pattern
+                        .split('/')
+                        .take_while(|part| !part.contains(['*', '?', '[', '{']))
+                        .collect();
+                    scopes.push(directory.join(prefix));
+                }
+            }
+            workspaces.push(Workspace {
+                root: directory.to_owned(),
+                patterns,
+                versions: HashMap::new(),
+            });
+        }
+        if workspaces.is_empty() {
+            return Ok(Self::default());
+        }
+        let candidates = if complete {
+            selected.keys().map(|p| p.to_path_buf()).collect::<Vec<_>>()
+        } else {
+            Scanner::scan_scoped_checked(root, &scopes)?
+                .into_iter()
+                .filter(|m| m.kind == ManifestKind::PackageJson)
+                .map(|m| m.path)
+                .collect()
+        };
+        for workspace in &mut workspaces {
+            for path in &candidates {
+                if workspace.contains(path) {
+                    let json = parse(path, &read(path, &selected)?)?;
+                    if let (Some(name), Some(ver)) =
+                        (json["name"].as_str(), json["version"].as_str())
+                        && let Ok(version) = Version::parse(ver)
+                    {
+                        workspace
+                            .versions
+                            .entry(name.to_owned())
+                            .or_default()
+                            .push(version);
+                    }
+                }
+            }
+        }
+        Ok(Self(workspaces))
+    }
+
+    /// Remove only dependencies satisfied by a declared local member.
+    pub fn retain_external(&self, manifest: &Path, deps: &mut Vec<DependencySpec>) {
+        let workspace = self
+            .0
+            .iter()
+            .rev()
+            .find(|ws| manifest.parent() == Some(ws.root.as_path()) || ws.contains(manifest));
+        if let Some(ws) = workspace {
+            deps.retain(|dep| {
+                !ws.versions.get(&dep.name).is_some_and(|versions| {
+                    Range::parse(&dep.current_req)
+                        .is_ok_and(|range| versions.iter().any(|v| range.satisfies(v)))
+                })
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dependency_check_updates_core::DependencySection;
+
+    #[test]
+    fn invalid_workspace_metadata_is_not_silently_treated_as_external() {
+        let path = Path::new("root/package.json");
+        for text in [r#"{"workspaces":["["]}"#, r#"{"workspaces": ["pkg"]"#] {
+            let found = NpmWorkspaces::discover(Path::new("root"), [(path, text)], true);
+            assert!(matches!(found, Err(DcuError::ManifestParse { .. })));
+        }
+        assert!(matches!(
+            read(Path::new(""), &HashMap::new()),
+            Err(DcuError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn workspace_linking_respects_glob_depth_and_heads_of_independent_projects() {
+        let root = Path::new("root/package.json");
+        let member = Path::new("root/packages/one/package.json");
+        let nested = Path::new("root/packages/one/example/package.json");
+        let workspaces = NpmWorkspaces::discover(
+            Path::new("root"),
+            [
+                (root, r#"{"workspaces":["packages/*"]}"#),
+                (member, r#"{"name":"@scope/pkg","version":"1.2.3"}"#),
+                (
+                    nested,
+                    r#"{"description":"mentions workspaces but is independent"}"#,
+                ),
+            ],
+            true,
+        )
+        .unwrap();
+        let mut deps = vec![DependencySpec {
+            name: "@scope/pkg".into(),
+            current_req: ">=1.0.0 <2.0.0".into(),
+            section: DependencySection::Dependencies,
+            path_version: None,
+        }];
+        workspaces.retain_external(nested, &mut deps);
+        assert_eq!(deps.len(), 1);
+        workspaces.retain_external(root, &mut deps);
+        assert!(deps.is_empty());
+    }
+}

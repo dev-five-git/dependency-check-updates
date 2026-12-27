@@ -55,9 +55,20 @@ pub(crate) fn probe(program: &str, args: &[&str]) -> Result<String, String> {
     if !result.status.success() {
         return Err(format!("version query failed: {}", text.trim()));
     }
+    parse_version(program, &text)
+}
+
+fn parse_version(program: &str, text: &str) -> Result<String, String> {
+    if program == "node" {
+        let raw = text.trim();
+        let version = raw.strip_prefix('v').unwrap_or(raw);
+        return semver::Version::parse(version)
+            .map(|v| v.to_string())
+            .map_err(|_| format!("unrecognized version output: {raw}"));
+    }
     regex::Regex::new(r#"(?:^|[\s"])([0-9]+(?:\.[0-9]+){0,2})"#)
         .unwrap()
-        .captures(&text)
+        .captures(text)
         .map(|c| c[1].to_owned())
         .ok_or_else(|| format!("unrecognized version output: {}", text.trim()))
 }
@@ -112,6 +123,21 @@ fn version_status(installed: &str, selected: Option<&str>) -> Status {
     }
 }
 
+// npm installs Bun and pnpm as command shims on Windows. Only retry a
+// missing executable, never an actual version-query failure.
+fn probe_installed(
+    program: &str,
+    args: &[&str],
+    windows: bool,
+    probe_tool: impl Fn(&str, &[&str]) -> Result<String, String>,
+) -> Result<String, String> {
+    probe_tool(program, args).or_else(|e| match (windows, program, e.as_str()) {
+        (true, "pnpm", "not installed") => probe_tool("pnpm.cmd", args),
+        (true, "bun", "not installed") => probe_tool("bun.cmd", args),
+        _ => Err(e),
+    })
+}
+
 async fn run_with_probe<F>(
     cli: &Cli,
     registry: &ToolRegistry,
@@ -150,17 +176,8 @@ where
         {
             continue;
         }
-        let program = program.to_owned();
-        let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
         let installed = tokio::task::spawn_blocking(move || {
-            let refs: Vec<_> = args.iter().map(String::as_str).collect();
-            probe_tool(&program, &refs).or_else(|e| {
-                if cfg!(windows) && program == "pnpm" && e == "not installed" {
-                    probe_tool("pnpm.cmd", &refs)
-                } else {
-                    Err(e)
-                }
-            })
+            probe_installed(program, &args, cfg!(windows), probe_tool)
         })
         .await
         .map_err(|e| crate::project::error(name, e.to_string()))?;
@@ -215,6 +232,34 @@ where
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn windows_shims_only_retry_missing_package_managers() {
+        let probe = |name: &str, _: &[&str]| match name {
+            "bun.cmd" | "pnpm.cmd" => Ok(name.to_owned()),
+            _ => Err("not installed".to_owned()),
+        };
+        for tool in ["bun", "pnpm"] {
+            assert_eq!(
+                probe_installed(tool, &[], true, probe).unwrap(),
+                format!("{tool}.cmd")
+            );
+            assert!(probe_installed(tool, &[], false, probe).is_err());
+        }
+        assert!(probe_installed("node", &[], true, probe).is_err());
+        assert_eq!(
+            probe_installed("bun", &[], true, |program, _| Err(program.into())),
+            Err("bun".into())
+        );
+    }
+
+    #[test]
+    fn node_version_accepts_the_cli_prefix_but_not_a_warning() {
+        assert_eq!(parse_version("node", "v24.13.0\r\n ").unwrap(), "24.13.0");
+        assert_eq!(parse_version("node", "24.13.0").unwrap(), "24.13.0");
+        assert!(parse_version("node", "warning 12: failed").is_err());
+        assert!(parse_version("node", "vv24.13.0").is_err());
+    }
 
     #[tokio::test]
     async fn probe_worker_failure_identifies_the_tool() {

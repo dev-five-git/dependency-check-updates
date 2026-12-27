@@ -40,6 +40,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 futures-util.workspace = true
 semver.workspace = true
+pep440_rs.workspace = true
 indicatif.workspace = true
 reqwest.workspace = true
 toml_edit.workspace = true

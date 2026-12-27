@@ -10,7 +10,7 @@ use dependency_check_updates_core::{
 };
 use dependency_check_updates_docker::{ComposeHandler, DockerRegistry, DockerfileHandler};
 use dependency_check_updates_github::{GitHubActionsRegistry, GitHubHandler};
-use dependency_check_updates_node::NodeHandler;
+use dependency_check_updates_node::{NodeHandler, NpmWorkspaces};
 use dependency_check_updates_python::{PyPiRegistry, PythonHandler};
 use dependency_check_updates_rust::{CratesIoRegistry, RustHandler};
 
@@ -420,6 +420,14 @@ where
     let mut manifests = Scanner::discover(root, cli.manifest.as_deref(), cli.deep)?;
     let documents =
         project::load_with_discovery(&manifests, root, cli.deep && cli.manifest.is_none())?;
+    let npm_workspaces = NpmWorkspaces::discover(
+        root,
+        documents
+            .values()
+            .filter(|d| d.path.ends_with("package.json"))
+            .map(|d| (d.path.as_path(), d.text.as_str())),
+        cli.deep && cli.manifest.is_none(),
+    )?;
     // Discovery already sorts paths. Only context expansion can add new files.
     let mut additional = Vec::new();
     for document in documents.values() {
@@ -478,6 +486,7 @@ where
         if manifest_ref.kind == ManifestKind::PackageJson
             && let Some(document) = &document
         {
+            npm_workspaces.retain_external(&manifest_ref.path, &mut parsed.dependencies);
             parsed.dependencies.extend(document.dependencies());
         }
         let total_deps = parsed.dependencies.len();
@@ -1127,6 +1136,18 @@ pub(crate) fn source_entry<'a>(job: &ManifestJob<'a>, index: usize) -> Option<&'
     job.sources.get(index.checked_sub(first_project)?).copied()
 }
 
+fn outside_python_range(kind: ManifestKind, requirement: &str, selected: Option<&str>) -> bool {
+    kind == ManifestKind::PyProjectToml
+        && requirement.contains(',')
+        && requirement
+            .parse::<pep440_rs::VersionSpecifiers>()
+            .is_ok_and(|range| {
+                selected
+                    .and_then(|v| v.parse::<pep440_rs::Version>().ok())
+                    .is_some_and(|version| !range.contains(&version))
+            })
+}
+
 pub(crate) fn report_rows(
     job: &ManifestJob,
     resolved: &[(usize, Result<ResolvedVersion, DcuError>)],
@@ -1183,6 +1204,12 @@ pub(crate) fn report_rows(
             {
                 status = Status::Unverified;
                 reason = Some("no candidate for requested target".into());
+            }
+            if status == Status::Current
+                && outside_python_range(job.manifest_ref.kind, &dep.current_req, selected.as_deref())
+            {
+                status = Status::Blocked;
+                reason = Some("selected version is outside the compound Python requirement. Automatic rewrite skipped".into());
             }
             let compatibility = compatibility.filter(|_| {
                 project_section(dep.section) && crate::compatibility::related(&dep.name)
@@ -1603,6 +1630,125 @@ mod tests {
         ] {
             assert!(diagnostic_message(&error).contains("specific detail"));
         }
+    }
+
+    #[tokio::test]
+    async fn npm_workspace_context_protects_local_links_in_all_scan_modes() {
+        use crate::tool_registry::Endpoints;
+        use clap::Parser;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            npm: server.uri(),
+            ..Endpoints::default()
+        });
+        for name in ["outside", "mismatch"] {
+            Mock::given(path(format!("/{name}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"dist-tags": {"latest":"7.0.0"}})),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+        }
+        for flags in [
+            vec!["dcu", "-u", "-d", "--fail-on-incomplete"],
+            vec![
+                "dcu",
+                "-u",
+                "--manifest",
+                "packages/app/package.json",
+                "--fail-on-incomplete",
+            ],
+            vec!["dcu", "-u", "--fail-on-incomplete"],
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let root_text = r#"{"name":"root","workspaces":{"packages":["./packages/*/","!packages/excluded"]},"dependencies":{"local":"1.0.0"}}"#;
+            std::fs::write(root.join("package.json"), root_text).unwrap();
+            for (directory, name) in [
+                ("local", "local"),
+                ("excluded", "outside"),
+                ("other", "mismatch"),
+            ] {
+                let dir = root.join("packages").join(directory);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join("package.json"),
+                    format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+                )
+                .unwrap();
+            }
+            let dir = root.join("packages/app");
+            std::fs::create_dir_all(&dir).unwrap();
+            let app = dir.join("package.json");
+            let app_text =
+                r#"{"dependencies":{"local":"^1.0.0","outside":"1.0.0","mismatch":"^2.0.0"}}"#;
+            std::fs::write(&app, app_text).unwrap();
+            let cli = Cli::parse_from(flags);
+            let report = execute_at(&cli, root, &registry, false).await.unwrap();
+            assert!(!report.incomplete());
+            let targeted = cli.deep || cli.manifest.is_some();
+            assert_eq!(report.summary().updated, if targeted { 2 } else { 0 });
+            assert_eq!(
+                std::fs::read_to_string(root.join("package.json")).unwrap(),
+                root_text
+            );
+            let expected = if targeted {
+                r#"{"dependencies":{"local":"^1.0.0","outside":"7.0.0","mismatch":"^7.0.0"}}"#
+            } else {
+                app_text
+            };
+            assert_eq!(std::fs::read_to_string(app).unwrap(), expected);
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn python_compound_bounds_explain_why_latest_cannot_be_written() {
+        use crate::tool_registry::Endpoints;
+        use clap::Parser;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        Mock::given(path("/requests/json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"info":{"version":"2.34.2"}})),
+            )
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            pypi: server.uri(),
+            ..Endpoints::default()
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let pyproject = temp.path().join("pyproject.toml");
+        let text = "[project]\ndependencies=['requests>=2.0,<2.1','requests>=2.0,<3.0']\n";
+        std::fs::write(&pyproject, text).unwrap();
+        let cli = Cli::parse_from([
+            "dcu",
+            "-u",
+            "--fail-on-incomplete",
+            "--format",
+            "json-report",
+        ]);
+        let report = execute_at(&cli, temp.path(), &registry, false)
+            .await
+            .unwrap();
+        assert!(report.incomplete());
+        let json = report.json(cli.format).unwrap();
+        assert_eq!(json["items"][0]["status"], "blocked");
+        assert!(
+            json["items"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("outside")
+        );
+        assert_eq!(json["items"][1]["status"], "current");
+        assert_eq!(std::fs::read_to_string(pyproject).unwrap(), text);
     }
 
     #[tokio::test]

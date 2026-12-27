@@ -169,6 +169,13 @@ pub(crate) fn compute_updates(
             continue;
         }
 
+        // A strict lower or upper bound cannot be moved to the selected
+        // release without changing its meaning. Tool and tag pins are handled
+        // by their own registries, independently of package range syntax.
+        if !resolves_to_an_exact_ref(dep.section) && !rewritable_requirement(&dep.current_req) {
+            continue;
+        }
+
         // Safety net: never suggest a downgrade. When both current and selected
         // can be parsed as semver (after padding short forms like `5` or `5.1`
         // to `5.0.0` / `5.1.0`), skip this dependency if selected <= current.
@@ -248,7 +255,7 @@ pub(crate) fn compute_updates(
 /// Returns `None` when the field is already in sync.
 fn sync_path_dep(dep: &DependencySpec, local_version: &str) -> Option<PlannedUpdate> {
     let current_bare = strip_range_prefix(&dep.current_req);
-    if current_bare.is_empty() {
+    if !rewritable_requirement(&dep.current_req) {
         // e.g. `version = "*"` — already matches any version, nothing to sync.
         return None;
     }
@@ -265,49 +272,29 @@ fn sync_path_dep(dep: &DependencySpec, local_version: &str) -> Option<PlannedUpd
         return None;
     }
 
-    Some(plan_update(
-        dep,
-        rewrite_with_range_prefix(&dep.current_req, current_bare, &new_bare),
-    ))
+    let req = rewrite_with_range_prefix(&dep.current_req, current_bare, &new_bare);
+    let local = semver::Version::parse(local_version).ok()?;
+    semver::VersionReq::parse(&req)
+        .ok()?
+        .matches(&local)
+        .then(|| plan_update(dep, req))
 }
 
-/// True when `current_bare` represents a compound version range — multiple
-/// clauses joined by `||` (npm OR), `,` (Cargo / `PyPI` AND), or an internal
-/// space (npm AND, e.g. `">=18.0.0 <19.0.0"`, or the npm hyphen-range form
-/// `"1.2.3 - 1.5.0"` meaning `>=1.2.3 <=1.5.0`).
-///
-/// Single clauses with a leading-operator space like `">= 1.0.0"` are NOT
-/// compound: `strip_range_prefix` already removed the leading non-digit run
-/// (including the space), so this helper sees `"1.0.0"` and returns `false`.
-///
-/// `compute_updates` cannot rewrite compound ranges without losing user
-/// intent — every clause beyond the first would be silently dropped when
-/// the registry-resolved version is reprefixed onto the original spec. The
-/// safe answer is to leave the manifest byte-identical until a real
-/// multi-clause rewriter exists.
+/// Both Cargo and npm accept these single clauses. A leading `v` is
+/// permitted for npm. Leave wildcard, compound and exclusive bounds intact.
+fn rewritable_requirement(req: &str) -> bool {
+    let req = req.trim();
+    semver::VersionReq::parse(req.strip_prefix('v').unwrap_or(req)).is_ok_and(|range| {
+        matches!(range.comparators.as_slice(), [c] if matches!(c.op,
+            semver::Op::Exact | semver::Op::Caret | semver::Op::Tilde | semver::Op::GreaterEq))
+    })
+}
+
+/// The operator and its spacing have already been stripped from the head.
 fn is_compound_range(current_bare: &str) -> bool {
-    if current_bare.contains("||") || current_bare.contains(',') {
-        return true;
-    }
-    // npm AND: a space whose left neighbour is a digit and whose right
-    // neighbour is a clause start (digit or one of `<>=~^!xX*`) — or `-`, the
-    // npm hyphen-range continuation (`A.B.C - X.Y.Z`). The x/X/* additions
-    // catch x-range (`1.2 x`) and wildcard (`1.0.0 *`) clause starts.
-    // Iterating bytes is safe because every character we test against is
-    // ASCII — a non-ASCII byte cannot equal `b' '` or be a digit / operator anyway.
-    let bytes = current_bare.as_bytes();
-    for i in 1..bytes.len().saturating_sub(1) {
-        if bytes[i] == b' '
-            && bytes[i - 1].is_ascii_digit()
-            && matches!(
-                bytes[i + 1],
-                b'<' | b'>' | b'=' | b'~' | b'^' | b'!' | b'-' | b'x' | b'X' | b'*' | b'0'..=b'9'
-            )
-        {
-            return true;
-        }
-    }
-    false
+    current_bare.contains("||")
+        || current_bare.contains(',')
+        || current_bare.trim().contains(char::is_whitespace)
 }
 
 /// Whether `version` is a plain numeric version — one or more dot-separated
@@ -471,6 +458,13 @@ mod tests {
     // space) are skipped: rewriting them would drop every clause beyond the
     // first, silently mangling the user's intent. The manifest stays
     // byte-identical until a real multi-clause rewriter exists.
+    #[case::exclusive_lower(">1.0.0", "2.0.0", "2.0.0", None)]
+    #[case::exclusive_upper("<1.0.0", "2.0.0", "2.0.0", None)]
+    #[case::inclusive_upper("<=1.0.0", "2.0.0", "2.0.0", None)]
+    #[case::wildcard_pin("1.*", "2.0.0", "2.0.0", None)]
+    #[case::tarball("../vendor/1.0.0.tgz", "2.0.0", "2.0.0", None)]
+    #[case::npm_multi_space("1.0.0  <3.0.0", "7.0.0", "7.0.0", None)]
+    #[case::npm_tabs(">=1.0.0\t<3.0.0", "7.0.0", "7.0.0", None)]
     #[case::npm_or_range_skipped("^17.0.0 || ^18.0.0", "18.3.1", "18.3.1", None)]
     #[case::npm_space_and_range_skipped(">=18.0.0 <19.0.0", "18.3.1", "18.3.1", None)]
     #[case::cargo_comma_and_range_skipped(">=1.0, <2.0", "1.5.0", "1.5.0", None)]
@@ -745,6 +739,12 @@ mod tests {
 
     #[rstest]
     // current manifest version, local crate version, expected `to` (None = no update).
+    #[case::exclusive_lower(">1.0.0", "1.1.0", None)]
+    #[case::upper("<2.0.0", "1.1.0", None)]
+    #[case::compound(">=1.0.0, <2.0.0", "1.1.0", None)]
+    #[case::wildcard("1.*", "1.1.0", None)]
+    #[case::exact("=1.0.0", "1.1.0", Some("=1.1.0"))]
+    #[case::prerelease("^1.0", "2.1.0-rc.1", Some("^2.1.0-rc.1"))]
     #[case::upgrade("0.2.0", "0.3.0", Some("0.3.0"))]
     // Exact sync allows a downgrade — the never-downgrade safety net is bypassed
     // for path deps because the local crate's version is the source of truth.

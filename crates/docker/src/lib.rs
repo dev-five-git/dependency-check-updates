@@ -38,6 +38,7 @@ use dependency_check_updates_core::{
 
 use image::ImageLocation;
 pub use registry::DockerRegistry;
+pub use yaml::YamlPins;
 
 /// Turn scanned image locations into dependency specs.
 fn to_dependencies(locations: Vec<ImageLocation>) -> Vec<DependencySpec> {
@@ -114,7 +115,12 @@ impl ManifestHandler for ComposeHandler {
                 path: path.to_path_buf(),
                 kind: ManifestKind::DockerCompose,
             },
-            dependencies: to_dependencies(yaml::scan(text)),
+            dependencies: YamlPins::parse(text)
+                .map_err(|detail| DcuError::ManifestParse {
+                    path: path.to_path_buf(),
+                    detail,
+                })?
+                .into_image_dependencies(),
         })
     }
 

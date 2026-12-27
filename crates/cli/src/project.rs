@@ -319,6 +319,25 @@ fn json_depth(text: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Only rewrite a complete argument. A method call or interpolation after a
+/// literal can change its meaning before Gradle sees the dependency.
+fn literal_ends_here(rest: &str, parenthesized: bool, plugin: bool) -> bool {
+    let trimmed = rest.trim_start();
+    if parenthesized {
+        return trimmed.starts_with(')');
+    }
+    if trimmed.starts_with(['.', '+', '?', '[', '*', '%', '-']) {
+        return false;
+    }
+    let line = rest.trim_start_matches([' ', '\t']);
+    line.is_empty()
+        || line.starts_with(['\r', '\n', '}', ';', '{'])
+        || (plugin
+            && line
+                .strip_prefix("apply")
+                .is_some_and(|s| s.starts_with([' ', '\t', '('])))
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_gradle(doc: &mut Document) {
     let clean = uncomment(&doc.text, true);
@@ -462,8 +481,9 @@ fn parse_gradle(doc: &mut Document) {
         let parts:Vec<_>=m.as_str().split(':').collect();
         if parts.len()!=3 { doc.entry(m.as_str(),m.as_str(),None,Section::Maven); continue; }
         let name=format!("{}:{}",parts[0],parts[1]); let version=parts[2];
-        let tail=clean[c.get(0).unwrap().end()..].trim_start();
-        if tail.starts_with('+') || tail.starts_with(".to") { doc.entry(&name,"dynamic concatenation",None,Section::Maven); continue; }
+        let call=c.get(0).unwrap();
+        let parenthesized=clean[call.start()..m.start()].contains('(');
+        if !literal_ends_here(&clean[call.end()..],parenthesized,false) { doc.entry(&name,"dynamic dependency expression",None,Section::Maven); continue; }
         if let Some(key)=reference_key(version) { doc.references.push(Reference{name,key,section:Section::Maven}); }
         else { doc.entry(&name,version,Some(m.end()-version.len()..m.end()),Section::Maven); }
     }
@@ -473,8 +493,10 @@ fn parse_gradle(doc: &mut Document) {
     }
     for c in rx!(r#"\bid\s*(?:\(\s*)?["']([^"']+)["']\s*\)?\s*version\s*(?:\(\s*)?(?:["']([^"']+)["']|([A-Za-z_]\w*))"#).captures_iter(&clean) {
         if !outside[c.get(0).unwrap().start()] { continue; }
-        let tail=clean[c.get(0).unwrap().end()..].trim_start();
-        if tail.starts_with('+') {doc.entry(&c[1],"dynamic plugin version",None,Section::GradlePlugin);continue;}
+        let call=c.get(0).unwrap();
+        let start=c.get(2).or_else(||c.get(3)).unwrap().start();
+        let parenthesized=clean[call.start()..start].rsplit_once("version").is_some_and(|(_,s)|s.contains('('));
+        if !literal_ends_here(&clean[call.end()..],parenthesized,true) {doc.entry(&c[1],"dynamic plugin version",None,Section::GradlePlugin);continue;}
         if let Some(m)=c.get(2) {
             if let Some(key)=reference_key(m.as_str()) {doc.references.push(Reference{name:c[1].to_owned(),key,section:Section::GradlePlugin});}
             else {doc.entry(&c[1],m.as_str(),Some(m.range()),Section::GradlePlugin);}
@@ -1461,6 +1483,26 @@ maven { url = 'https://fake.invalid' }
         );
         let mut doc = parse("", Path::new("unknown.txt")).unwrap();
         parse_tools(&mut doc).unwrap();
+    }
+
+    #[test]
+    fn computed_maven_and_plugin_arguments_never_offer_a_writable_span() {
+        let text = r#"
+implementation("sample:lib:1.0.0".replace("1.0", "2.0"))
+implementation("sample:lib:1.0.0"
+    .format("2.0"))
+api 'org:lib:1.0'.replace('1', '2')
+id("sample.plugin") version "1.0".replace("1", "2")
+implementation("safe:example:1.0") { exclude(group = "org") }
+id("good.plugin") version "1.0" apply false
+"#;
+        let doc = parse(text, Path::new("build.gradle.kts")).unwrap();
+        assert_eq!(doc.entries.len(), 6);
+        for entry in &doc.entries {
+            let dynamic = !matches!(entry.dep.name.as_str(), "safe:example" | "good.plugin");
+            assert_eq!(entry.span.is_none(), dynamic, "{entry:?}");
+            assert_eq!(entry.reason.is_some(), dynamic, "{entry:?}");
+        }
     }
 
     #[test]

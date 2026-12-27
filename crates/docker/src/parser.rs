@@ -21,14 +21,74 @@ const FROM: &str = "FROM";
 /// the scan.
 pub(crate) fn scan(text: &str) -> Vec<ImageLocation> {
     let mut locations = Vec::new();
-    let mut offset = 0usize;
-    for line in text.split_inclusive('\n') {
-        if let Some(location) = scan_line(line, offset) {
-            locations.push(location);
-        }
+    let mut offset = 0;
+    let mut lines = text.split_inclusive('\n');
+    let mut escape = '\\';
+    let mut continued = false;
+    while let Some(line) = lines.next() {
+        let start = offset;
         offset += line.len();
+        let instr = line.trim();
+        if instr.is_empty() {
+            continue;
+        }
+        if let Some(comment) = instr.strip_prefix('#') {
+            if let Some((key, value)) = comment.split_once('=')
+                && key.trim().eq_ignore_ascii_case("escape")
+                && matches!(value.trim(), "\\" | "`")
+            {
+                escape = value.trim().as_bytes()[0] as char;
+            }
+            continue;
+        }
+        if !continued {
+            if let Some(location) = scan_line(line, start) {
+                locations.push(location);
+            }
+            if instr.contains("<<")
+                && instr.split_ascii_whitespace().next().is_some_and(|name| {
+                    ["RUN", "COPY", "ADD"]
+                        .iter()
+                        .any(|kw| name.eq_ignore_ascii_case(kw))
+                })
+            {
+                skip_bodies(instr, &mut lines, &mut offset);
+            }
+        }
+        continued = instr.ends_with(escape);
     }
     locations
+}
+
+/// Take heredocs in declaration order. Their contents are arbitrary data,
+/// even if a line looks exactly like an instruction or another heredoc.
+fn skip_bodies<'a>(header: &str, lines: &mut impl Iterator<Item = &'a str>, offset: &mut usize) {
+    for word in header.split_ascii_whitespace() {
+        let Some(marker) = word
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .strip_prefix("<<")
+        else {
+            continue;
+        };
+        let strip_tabs = marker.starts_with('-');
+        let marker = marker.strip_prefix('-').unwrap_or(marker);
+        let marker = marker.trim_matches(['\'', '"', '\\']);
+        if marker.is_empty() || marker.starts_with('<') {
+            continue;
+        }
+        for body in lines.by_ref() {
+            *offset += body.len();
+            let body = body.trim_end_matches(['\r', '\n']);
+            if (if strip_tabs {
+                body.trim_start_matches('\t')
+            } else {
+                body
+            }) == marker
+            {
+                break;
+            }
+        }
+    }
 }
 
 /// Scan a single line, returning its image location iff the line is a `FROM`
@@ -153,6 +213,32 @@ mod tests {
             locations.is_empty(),
             "expected no matches, got {locations:?}"
         );
+    }
+
+    #[test]
+    fn docker_escape_directive_and_here_strings_do_not_hide_stages() {
+        let text = "# escape=`\nRUN echo `\nFROM data:4\nRUN echo <<<example\nFROM alpine:3.18\n";
+        let pins = scan(text);
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].tag, "3.18");
+    }
+
+    #[test]
+    fn heredoc_data_and_continuation_lines_are_not_build_stages() {
+        let text = concat!(
+            "FROM alpine:3.12\r\n",
+            "COPY <<'DOC' <<-END /tmp/\r\nFROM redis:1\r\nDOC\r\n",
+            "\tFROM redis:2\r\n\tEND\r\n",
+            "run <<\"SCRIPT\"\nFROM redis:3\nSCRIPT\n",
+            "RUN echo \\\n# comment\nFROM redis:4\n",
+            "FROM node:20\n",
+            "COPY <<UNTERMINATED /example\nFROM redis:5\n"
+        );
+        let tags: Vec<_> = scan(text)
+            .into_iter()
+            .map(|i| &text[i.tag_start..i.tag_end])
+            .collect();
+        assert_eq!(tags, ["3.12", "20"]);
     }
 
     #[test]

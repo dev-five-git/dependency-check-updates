@@ -1507,7 +1507,7 @@ async fn python_parenthesized_pins_preserve_format_and_share_normalized_lookups(
     let text = concat!(
         "[build-system]\r\nrequires = [\r\n",
         "    \"My.Package[extra]  ( == v1.0  ) ; python_version >= '3.9'\", # keep\r\n",
-        "    \"my--package (>=1.0,<2.0)\",\r\n",
+        "    \"my--package (>=1.0,<3.0)\",\r\n",
         "]\r\n",
         "[project]\r\ndependencies = [\"my_._package (>=V1.0)\"]\r\n",
         "[dependency-groups]\r\ntest = [\"my-package~=v1.0\"]\r\n",
