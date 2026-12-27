@@ -31,39 +31,42 @@ impl PackageJsonManifest {
         let parsed: Value =
             serde_json::from_str(text).map_err(|e| PackageJsonError::ParseFailed(e.to_string()))?;
 
-        let dependencies = Self::collect_dependencies(&parsed);
+        let dependencies = dependencies_from_json(parsed);
 
         Ok(Self { dependencies })
     }
+}
 
-    fn collect_dependencies(root: &Value) -> Vec<DependencySpec> {
-        let capacity = DEPENDENCY_SECTIONS
-            .iter()
-            .filter_map(|(_, key)| root.get(key).and_then(Value::as_object))
-            .map(serde_json::Map::len)
-            .sum();
-        let mut deps = Vec::with_capacity(capacity);
+/// Collect npm dependencies from an already decoded `package.json`.
+/// Consume its maps to reuse package names and requirements in source order.
+#[must_use]
+pub fn dependencies_from_json(mut root: Value) -> Vec<DependencySpec> {
+    let capacity = DEPENDENCY_SECTIONS
+        .iter()
+        .filter_map(|(_, key)| root.get(key).and_then(Value::as_object))
+        .map(serde_json::Map::len)
+        .sum();
+    let mut deps = Vec::with_capacity(capacity);
 
-        for &(section, key) in DEPENDENCY_SECTIONS {
-            if let Some(Value::Object(map)) = root.get(key) {
-                for (name, value) in map {
-                    if let Some(version_str) = value.as_str()
-                        && is_version_spec(version_str)
-                    {
-                        deps.push(DependencySpec {
-                            name: name.clone(),
-                            current_req: version_str.to_owned(),
-                            section,
-                            path_version: None,
-                        });
-                    }
-                    // Non-string values (object form like { "version": "^1.0" }) are skipped.
+    for &(section, key) in DEPENDENCY_SECTIONS {
+        if let Some(Value::Object(map)) = root.get_mut(key).map(Value::take) {
+            for (name, value) in map {
+                if let Value::String(current_req) = value
+                    && is_version_spec(&current_req)
+                {
+                    deps.push(DependencySpec {
+                        name,
+                        current_req,
+                        section,
+                        path_version: None,
+                    });
                 }
+                // Non-string values (object form like { "version": "^1.0" }) are skipped.
             }
         }
-
-        deps
     }
+
+    deps
 }
 
 /// Only registry semver specs participate in version selection. A digit in a

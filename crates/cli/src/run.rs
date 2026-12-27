@@ -418,7 +418,7 @@ where
 
     // 1. Discover manifests
     let mut manifests = Scanner::discover(root, cli.manifest.as_deref(), cli.deep)?;
-    let documents =
+    let mut documents =
         project::load_with_discovery(&manifests, root, cli.deep && cli.manifest.is_none())?;
     let npm_workspaces = NpmWorkspaces::discover(
         root,
@@ -454,7 +454,19 @@ where
     // 2. Parse all manifests and collect deps (sync — fast, no I/O wait)
     let mut manifest_jobs: Vec<ManifestJob> = Vec::with_capacity(manifests.len());
 
-    for manifest_ref in manifests {
+    // Move the parsed npm specs out before jobs borrow the documents.
+    // Keep manifest order so we do not need another path index.
+    let npm_dependencies: Vec<_> = manifests
+        .iter()
+        .map(|m| {
+            if m.kind == ManifestKind::PackageJson {
+                documents.get_mut(&m.path)?.npm_dependencies.take()
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (manifest_ref, npm_deps) in manifests.into_iter().zip(npm_dependencies) {
         let document = documents.get(&manifest_ref.path);
         let text = manifest_text(&manifest_ref.path, document)?;
         let display_path = manifest_ref
@@ -482,20 +494,20 @@ where
             }
         };
 
-        let mut parsed = handler.parse(&text, &manifest_ref.path)?;
-        if manifest_ref.kind == ManifestKind::PackageJson
-            && let Some(document) = &document
-        {
-            npm_workspaces.retain_external(&manifest_ref.path, &mut parsed.dependencies);
-            parsed.dependencies.extend(document.dependencies());
-        }
-        let total_deps = parsed.dependencies.len();
+        let dependencies = if let Some(mut deps) = npm_deps {
+            npm_workspaces.retain_external(&manifest_ref.path, &mut deps);
+            deps.extend(document.expect("npm document").dependencies());
+            deps
+        } else {
+            handler.parse(&text, &manifest_ref.path)?.dependencies
+        };
+        let total_deps = dependencies.len();
         debug!(total_deps, "parsed dependencies");
-        for dep in &parsed.dependencies {
+        for dep in &dependencies {
             trace!(name = %dep.name, version = %dep.current_req, section = %dep.section, "found dependency");
         }
 
-        let deps = filter_deps(parsed.dependencies, &cli.filter, &cli.reject);
+        let deps = filter_deps(dependencies, &cli.filter, &cli.reject);
         if deps.len() != total_deps {
             debug!(
                 before = total_deps,
