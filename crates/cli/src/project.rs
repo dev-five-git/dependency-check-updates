@@ -48,6 +48,7 @@ pub(crate) struct Document {
     pub entries: Vec<Entry>,
     /// Extracted alongside packageManager, then moved into the manifest job.
     pub npm_dependencies: Option<Vec<DependencySpec>>,
+    pub npm_identity: Option<(String, String)>,
     pub checksum: Option<Range<usize>>,
     pub distribution: Option<String>,
     pub applied_plugins: Vec<String>,
@@ -259,11 +260,22 @@ impl ManifestHandler for ProjectHandler<'_> {
 }
 
 pub(crate) fn parse(text: impl Into<String>, path: &Path) -> Result<Document, DcuError> {
+    parse_filtered(text.into(), path, None)
+}
+
+type NpmFilter<'a> = Option<&'a dyn Fn(&str) -> bool>;
+
+fn parse_filtered(
+    text: String,
+    path: &Path,
+    npm_filter: NpmFilter<'_>,
+) -> Result<Document, DcuError> {
     let mut doc = Document {
         path: path.to_owned(),
-        text: text.into(),
+        text,
         entries: Vec::new(),
         npm_dependencies: None,
+        npm_identity: None,
         definitions: Vec::new(),
         references: Vec::new(),
         repositories: Vec::new(),
@@ -281,7 +293,9 @@ pub(crate) fn parse(text: impl Into<String>, path: &Path) -> Result<Document, Dc
         Some(ManifestKind::GradleCatalog) => parse_catalog(&mut doc)?,
         Some(ManifestKind::GradleProperties) => parse_properties(&mut doc),
         Some(ManifestKind::GradleWrapper) => parse_wrapper(&mut doc),
-        Some(ManifestKind::ToolVersions | ManifestKind::PackageJson) => parse_tools(&mut doc)?,
+        Some(ManifestKind::ToolVersions | ManifestKind::PackageJson) => {
+            parse_tools(&mut doc, npm_filter)?;
+        }
         _ => {}
     }
     Ok(doc)
@@ -710,11 +724,11 @@ fn tool_name(name: &str) -> Option<&'static str> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
+fn parse_tools(doc: &mut Document, npm_filter: NpmFilter<'_>) -> Result<(), DcuError> {
     let filename = doc.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     match filename {
         "package.json" => {
-            let json: serde_json::Value = serde_json::from_str(&doc.text)
+            let mut json: serde_json::Value = serde_json::from_str(&doc.text)
                 .map_err(|e| error("package.json", e.to_string()))?;
             if let Some(manager) = json
                 .get("packageManager")
@@ -756,8 +770,16 @@ fn parse_tools(doc: &mut Document) -> Result<(), DcuError> {
                     doc.entry(name, value, None, Section::Toolchain);
                 }
             }
-            doc.npm_dependencies =
-                Some(dependency_check_updates_node::dependencies_from_json(json));
+            if let Some(serde_json::Value::String(name)) =
+                json.get_mut("name").map(serde_json::Value::take)
+                && let Some(serde_json::Value::String(version)) =
+                    json.get_mut("version").map(serde_json::Value::take)
+            {
+                doc.npm_identity = Some((name, version));
+            }
+            doc.npm_dependencies = Some(
+                dependency_check_updates_node::dependencies_from_json_filtered(json, npm_filter),
+            );
         }
         ".nvmrc" | ".node-version" | "rust-toolchain" => {
             let clean = uncomment(&doc.text, false);
@@ -831,7 +853,7 @@ pub(crate) fn load(
     manifests: &[ManifestRef],
     root: &Path,
 ) -> Result<HashMap<PathBuf, Document>, DcuError> {
-    load_with_discovery(manifests, root, false)
+    load_with_discovery(manifests, root, false, None)
 }
 
 fn gradle_kind(path: &Path) -> bool {
@@ -859,12 +881,16 @@ fn build_root(path: &Path, root: &Path) -> PathBuf {
         .to_owned()
 }
 
-fn read_document(path: &Path, selected: &BTreeSet<PathBuf>) -> Result<Document, DcuError> {
+fn read_document(
+    path: &Path,
+    selected: &BTreeSet<PathBuf>,
+    npm_filter: NpmFilter<'_>,
+) -> Result<Document, DcuError> {
     let text = std::fs::read_to_string(path).map_err(|source| DcuError::Io {
         path: path.to_owned(),
         source,
     })?;
-    let mut doc = parse(text, path)?;
+    let mut doc = parse_filtered(text, path, npm_filter)?;
     if !selected.contains(path) {
         for entry in &mut doc.entries {
             entry.requested = false;
@@ -963,6 +989,7 @@ pub(crate) fn load_with_discovery(
     manifests: &[ManifestRef],
     root: &Path,
     reuse_deep: bool,
+    npm_filter: NpmFilter<'_>,
 ) -> Result<HashMap<PathBuf, Document>, DcuError> {
     let mut documents = HashMap::new();
     let mut paths: BTreeSet<_> = manifests
@@ -1037,7 +1064,7 @@ pub(crate) fn load_with_discovery(
         }
     }
     for path in paths {
-        let doc = read_document(&path, &selected)?;
+        let doc = read_document(&path, &selected, npm_filter)?;
         documents.insert(path, doc);
     }
     // Standalone tool pins and packageManager have no Gradle references to resolve.
@@ -1085,7 +1112,7 @@ pub(crate) fn load_with_discovery(
                 && ManifestKind::from_path(path) != Some(ManifestKind::GradleCatalog)
                 && !documents.contains_key(path)
             {
-                documents.insert(path.clone(), read_document(path, &selected)?);
+                documents.insert(path.clone(), read_document(path, &selected, npm_filter)?);
             }
         }
     }
@@ -1108,7 +1135,7 @@ pub(crate) fn load_with_discovery(
     catalogs.sort();
     catalogs.dedup();
     for path in catalogs {
-        documents.insert(path.clone(), read_document(&path, &selected)?);
+        documents.insert(path.clone(), read_document(&path, &selected, npm_filter)?);
     }
     // Only raw repository declarations and the original entry counts must
     // survive while we attach inherited repositories and append consumers.
@@ -1387,7 +1414,7 @@ mod tests {
         std::fs::write(&android, "compileSdk = 35\nimplementation(libs.absent)\n").unwrap();
         std::fs::write(&package, r#"{"packageManager":"npm@10.0.0"}"#).unwrap();
         let manifests = dependency_check_updates_core::Scanner::scan_deep_checked(root).unwrap();
-        let docs = load_with_discovery(&manifests, root, true).unwrap();
+        let docs = load_with_discovery(&manifests, root, true, None).unwrap();
         let alias = docs[&android]
             .entries
             .iter()
@@ -1420,7 +1447,7 @@ mod tests {
             ).unwrap();
         }
         let manifests = dependency_check_updates_core::Scanner::scan_deep_checked(root).unwrap();
-        let docs = load_with_discovery(&manifests, root, true).unwrap();
+        let docs = load_with_discovery(&manifests, root, true, None).unwrap();
         let entries = &docs[&catalog].entries;
         assert_eq!(entries.len(), 4);
         for (dir, start, url) in [
@@ -1463,7 +1490,7 @@ mod tests {
             path: root.join("a/build.gradle.kts"),
             kind: ManifestKind::Gradle,
         };
-        let docs = load_with_discovery(&[selected], root, false).unwrap();
+        let docs = load_with_discovery(&[selected], root, false, None).unwrap();
         assert!(docs.contains_key(&root.join("b/gradle/libs.versions.toml")));
         assert_eq!(
             docs[&root.join("b/build.gradle.kts")].resolved_uses[0]
@@ -1498,7 +1525,7 @@ maven { url = 'https://fake.invalid' }
                 .is_empty()
         );
         let mut doc = parse("", Path::new("unknown.txt")).unwrap();
-        parse_tools(&mut doc).unwrap();
+        parse_tools(&mut doc, None).unwrap();
     }
 
     #[test]

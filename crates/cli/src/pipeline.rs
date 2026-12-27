@@ -7,30 +7,31 @@ use dependency_check_updates_core::{
     count_numeric_segments, pad_to_three_segments, split_numeric_head, strip_range_prefix,
 };
 
+pub(crate) fn matches_filter(name: &str, include: &[String], exclude: &[String]) -> bool {
+    (include.is_empty() || include.iter().any(|f| name.contains(f.as_str())))
+        && !exclude.iter().any(|x| name.contains(x.as_str()))
+}
+
 /// Filter dependencies by include/exclude patterns.
 ///
 /// Consumes `deps` so kept specs move into the returned vec — no `String`
 /// clones on the default code path where neither filter is active and every
 /// dependency survives.
 pub(crate) fn filter_deps(
-    deps: Vec<DependencySpec>,
+    mut deps: Vec<DependencySpec>,
     include: &[String],
     exclude: &[String],
 ) -> Vec<DependencySpec> {
     if include.is_empty() && exclude.is_empty() {
         return deps;
     }
-    deps.into_iter()
-        .filter(|dep| {
-            if !include.is_empty() && !include.iter().any(|f| dep.name.contains(f.as_str())) {
-                return false;
-            }
-            if exclude.iter().any(|x| dep.name.contains(x.as_str())) {
-                return false;
-            }
-            true
-        })
-        .collect()
+    deps.retain(|dep| matches_filter(&dep.name, include, exclude));
+    // Jobs live until resolution completes. Do not hold a full manifest's
+    // backing allocation for an empty or sparsely selected result.
+    if deps.len() < deps.capacity() / 2 {
+        deps.shrink_to_fit();
+    }
+    deps
 }
 
 /// Re-attach the range prefix from `current_req` onto a new bare version.
@@ -779,6 +780,12 @@ mod tests {
             }
             None => assert!(updates.is_empty(), "expected no update, got: {updates:?}"),
         }
+    }
+
+    #[test]
+    fn empty_selection_releases_the_original_manifest_buffer() {
+        let deps = (0..1024).map(|_| dep("unselected", "1")).collect();
+        assert_eq!(filter_deps(deps, &[], &["unselected".into()]).capacity(), 0);
     }
 
     #[rstest]

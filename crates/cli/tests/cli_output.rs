@@ -69,6 +69,35 @@ fn json_stdout_is_one_document_and_reports_unsupported_declarations() {
 }
 
 #[test]
+fn verbose_npm_counts_exclude_local_members_but_trace_unselected_packages() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("child")).unwrap();
+    std::fs::write(
+        root.join("child/package.json"),
+        r#"{"name":"local","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("package.json"),
+        r#"{"workspaces":["child"],"dependencies":{"local":"^1","external":"^2"},"packageManager":"pnpm@1.0.0"}"#).unwrap();
+    for flag in ["-vv", "-vvv"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dcu"))
+            .current_dir(root)
+            .env_remove("RUST_LOG")
+            .env("NO_COLOR", "1")
+            .args(["-d", flag, "nothing", "--format", "json-report"])
+            .output()
+            .unwrap();
+        let logs = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{logs}");
+        assert!(logs.contains("before=2 after=0"), "{logs}");
+        assert_eq!(logs.contains("name=external"), flag == "-vvv", "{logs}");
+        assert_eq!(logs.contains("name=pnpm"), flag == "-vvv", "{logs}");
+        assert!(!logs.contains("name=local"), "{logs}");
+    }
+}
+
+#[test]
 fn verbose_package_counts_exclude_unsupported_pins_and_stay_on_stderr() {
     let root = TempDir::new().unwrap();
     for (dir, manifest) in [
