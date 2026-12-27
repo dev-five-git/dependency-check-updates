@@ -25,26 +25,28 @@ impl Workspace {
     ) -> Result<(), DcuError> {
         for path in candidates {
             if self.contains(path) {
-                let json;
-                let (name, ver) = if let Some(cached) = identity(path) {
-                    cached
+                if let Some((name, ver)) = identity(path) {
+                    self.add_version(name, ver);
                 } else {
-                    json = parse(path, &read(path, selected)?)?;
-                    let (Some(name), Some(ver)) = (json["name"].as_str(), json["version"].as_str())
-                    else {
-                        continue;
-                    };
-                    (name, ver)
-                };
-                if let Ok(version) = Version::parse(ver) {
-                    self.versions
-                        .entry(name.to_owned())
-                        .or_default()
-                        .push(version);
+                    let json = parse(path, &read(path, selected)?)?;
+                    if let (Some(name), Some(ver)) =
+                        (json["name"].as_str(), json["version"].as_str())
+                    {
+                        self.add_version(name, ver);
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn add_version(&mut self, name: &str, ver: &str) {
+        if let Ok(version) = Version::parse(ver) {
+            self.versions
+                .entry(name.to_owned())
+                .or_default()
+                .push(version);
+        }
     }
 
     fn contains(&self, path: &Path) -> bool {
@@ -277,6 +279,24 @@ mod tests {
         let versions = &workspaces.0[0].versions;
         assert_eq!(versions.len(), 1);
         assert_eq!(versions["cached"], [Version::parse("1.2.3").unwrap()]);
+    }
+
+    #[test]
+    fn uncached_member_parse_errors_still_name_the_broken_manifest() {
+        let root = Path::new("root/package.json");
+        let cached = Path::new("root/packages/known/package.json");
+        let broken = Path::new("root/packages/broken/package.json");
+        let result = NpmWorkspaces::discover_with_identities(
+            Path::new("root"),
+            [
+                (root, r#"{"workspaces":["packages/*"]}"#),
+                (cached, r#"{"name":"known","version":"1.0.0"}"#),
+                (broken, r#"{"name":"broken","version":"#),
+            ],
+            true,
+            |path| (path == cached).then_some(("known", "1.0.0")),
+        );
+        assert!(matches!(result, Err(DcuError::ManifestParse { path, .. }) if path == broken));
     }
 
     #[test]
