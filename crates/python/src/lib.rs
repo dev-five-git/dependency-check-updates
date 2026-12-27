@@ -35,7 +35,8 @@ impl PythonHandler {
             dep.section,
             DependencySection::Dependencies | DependencySection::DevDependencies
         );
-        let operator = prefix.trim_end();
+        // PEP 440 permits a single leading v. Keep its spelling in the output.
+        let operator = prefix.strip_suffix(['v', 'V']).unwrap_or(prefix).trim_end();
         let exact = match operator {
             "==" => true,
             ">=" | "~=" => false,
@@ -46,6 +47,7 @@ impl PythonHandler {
         // Parsing just one version also rejects compound ranges and wildcard pins.
         let current = bare.parse::<Version>().ok()?;
         let candidate = selected.parse::<Version>().ok()?;
+        let selected = selected.strip_prefix(['v', 'V']).unwrap_or(selected);
         // PEP 440 permits a local version label only in an exact pin.
         if candidate <= current || (!exact && selected.contains('+')) {
             return None;
@@ -109,6 +111,11 @@ mod tests {
 
     #[rstest]
     #[case::exact("==1.2", "2.1.3", Some("==2.1.3"))]
+    #[case::exact_v("==v1.2", "2.1.3", Some("==v2.1.3"))]
+    #[case::single_prefix("== V1.2", "v2.1.3", Some("== V2.1.3"))]
+    #[case::lower_bound_v(">=v1.2", "V2.1.3", Some(">=v2.1"))]
+    #[case::exclude_v("!=v1.2", "2.1.3", None)]
+    #[case::invalid_prefix("==vv1.2", "2.1.3", None)]
     #[case::exact_pre("== 1.2", "2.1.3rc1", Some("== 2.1.3rc1"))]
     #[case::exact_local("==1", "2.0+abc", Some("==2.0+abc"))]
     #[case::range_local(">=1.0", "2.0+abc", None)]
