@@ -100,22 +100,18 @@ impl<'de> Visitor<'de> for Verify<'_> {
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         while let Some(JsonString(key)) = map.next_key()? {
-            match &mut self {
-                Self::Manifest(sections) => {
-                    if let Some(versions) = sections.remove(key.as_ref()) {
-                        map.next_value_seed(Self::Versions(versions))?;
-                        continue;
-                    }
-                }
-                Self::Versions(versions) => {
-                    if let Some((expected, matched)) = versions.remove(key.as_ref()) {
-                        *matched = map.next_value::<JsonString>()?.0 == expected;
-                        continue;
-                    }
-                }
+            if let Self::Manifest(sections) = &mut self
+                && let Some(versions) = sections.remove(key.as_ref())
+            {
+                map.next_value_seed(Self::Versions(versions))?;
+            } else if let Self::Versions(versions) = &mut self
+                && let Some((expected, matched)) = versions.remove(key.as_ref())
+            {
+                *matched = map.next_value::<JsonString>()?.0 == expected;
+            } else {
+                // IgnoredAny would accept unpaired surrogates and oversized numbers.
+                map.next_value::<serde_json::Value>()?;
             }
-            // IgnoredAny would accept unpaired surrogates and oversized numbers.
-            map.next_value::<serde_json::Value>()?;
         }
         Ok(())
     }
@@ -686,6 +682,22 @@ mod tests {
         let input = r#"{"dependencies":{"react":"1.0.0"}}"#;
         let result = JsonPatcher::apply(input, &[update("react", "1.0.0", r"2.\u0030.0")]);
         assert!(matches!(result, Err(PatchError::Target(name)) if name == "react"));
+    }
+
+    #[test]
+    fn verifies_same_package_in_multiple_sections_in_plan_order() {
+        let input = r#"{"name":"app","dependencies":{"x":"1","other":"1"},"devDependencies":{"\u0078":"2"},"peerDependencies":{"x":"3"}}"#;
+        let updates = [
+            PlannedUpdate {
+                section: DependencySection::DevDependencies,
+                ..update("x", "2", "22")
+            },
+            update("x", "1", "11"),
+        ];
+        assert_eq!(
+            JsonPatcher::apply(input, &updates).unwrap(),
+            r#"{"name":"app","dependencies":{"x":"11","other":"1"},"devDependencies":{"\u0078":"22"},"peerDependencies":{"x":"3"}}"#
+        );
     }
 
     #[test]
