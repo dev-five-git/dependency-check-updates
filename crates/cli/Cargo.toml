@@ -1,7 +1,7 @@
 [package]
 name = "dependency-check-updates"
 default-run = "dependency-check-updates"
-version = "0.3.0"
+version = "0.4.0"
 description = "Fast multi-ecosystem dependency updater: package.json, Cargo.toml, pyproject.toml in a single CLI (like npm-check-updates for every language)"
 edition.workspace = true
 rust-version.workspace = true

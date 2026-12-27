@@ -413,7 +413,7 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "dependency-check-updates"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "dependency-check-updates-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "futures-util",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "dependency-check-updates-docker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dependency-check-updates-core",
  "futures-util",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "dependency-check-updates-github"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dependency-check-updates-core",
  "dependency-check-updates-docker",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "dependency-check-updates-node"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "criterion",
  "dependency-check-updates-core",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "dependency-check-updates-python"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dependency-check-updates-core",
  "pep440_rs",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "dependency-check-updates-rust"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dependency-check-updates-core",
  "rstest",
