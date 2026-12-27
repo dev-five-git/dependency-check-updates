@@ -264,10 +264,10 @@ jobs:
             os: windows
 
           # macOS
-          - runner: macos-14
+          - runner: macos-latest
             target: x86_64
             os: macos
-          - runner: macos-14
+          - runner: macos-latest
             target: aarch64
             os: macos
     steps:
@@ -433,7 +433,6 @@ jobs:
     if: ${{ contains(needs.changepacks.outputs.changepacks, 'crates/cli/Cargo.toml') }}
     permissions:
       contents: write
-      id-token: write
     name: Upload Assets for ${{ matrix.platform }}
     runs-on: ${{ matrix.platform }}
     strategy:
@@ -450,12 +449,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary_name: dependency-check-updates-windows-x86_64.exe
             dcu_binary_name: dcu-windows-x86_64.exe
-          - platform: macos-14
+          - platform: macos-latest
             os: macos
             target: x86_64-apple-darwin
             binary_name: dependency-check-updates-darwin-x86_64
             dcu_binary_name: dcu-darwin-x86_64
-          - platform: macos-14
+          - platform: macos-latest
             os: macos
             target: aarch64-apple-darwin
             binary_name: dependency-check-updates-darwin-arm64
@@ -466,7 +465,6 @@ jobs:
         with:
           toolchain: stable
           target: ${{ matrix.target }}
-          components: clippy, rustfmt
       - name: Build Rust binaries
         # The cli crate produces both `dependency-check-updates` and `dcu` from
         # one `cargo build -p dependency-check-updates` invocation — see the
