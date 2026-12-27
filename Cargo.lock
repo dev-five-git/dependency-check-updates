@@ -417,7 +417,7 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "dependency-check-updates"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "dependency-check-updates-node"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "criterion",
  "dependency-check-updates-core",
