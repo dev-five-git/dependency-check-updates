@@ -1,17 +1,7 @@
-//! Line-based parser for GitHub Actions `uses:` directives.
-//!
-//! A full YAML parser is intentionally avoided: round-tripping YAML through any
-//! emitter strips comments, blank lines, and anchor formatting, and that loss
-//! is unacceptable for workflow files which are read by humans far more often
-//! than by machines.
-//!
-//! The parser walks the text line by line, identifies every `uses:` key, splits
-//! its scalar value on `@`, and records absolute byte offsets of the version
-//! ref so the patcher can perform surgical substring replacement.
+//! Action references are matched by YAML path and patched in the original bytes.
 
-use dependency_check_updates_core::{
-    DependencySection, DependencySpec, is_version_ref, scalar_value_bounds,
-};
+use dependency_check_updates_core::{DependencySection, DependencySpec, is_version_ref};
+use dependency_check_updates_docker::YamlPins;
 
 /// A located `uses:` directive in the workflow text.
 #[derive(Debug)]
@@ -37,14 +27,12 @@ pub struct WorkflowManifest {
 }
 
 impl WorkflowManifest {
-    /// Parse a workflow file from raw text.
-    ///
-    /// Infallible: malformed YAML never aborts the scan — the line-based
-    /// approach simply skips lines that do not match the `uses:` pattern.
-    #[must_use]
-    pub fn parse(text: &str) -> Self {
-        let dependencies = scan(text)
+    /// Locate action and container references with one walk of the YAML tree.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut pins = YamlPins::parse(text)?;
+        let mut dependencies: Vec<_> = std::mem::take(&mut pins.actions)
             .into_iter()
+            .filter_map(locate)
             .map(|loc| DependencySpec {
                 name: loc.name,
                 current_req: loc.current_ref,
@@ -52,58 +40,30 @@ impl WorkflowManifest {
                 path_version: None,
             })
             .collect();
-
-        Self { dependencies }
+        dependencies.extend(pins.into_image_dependencies());
+        Ok(Self { dependencies })
     }
 }
 
-/// Scan workflow text and return every `uses: owner/repo@ref` directive
-/// whose ref looks like a version (per [`is_version_ref`]).
-#[must_use]
 pub fn scan(text: &str) -> Vec<UsesLocation> {
-    let mut locations = Vec::new();
-    let mut offset = 0usize;
-    for line in text.split_inclusive('\n') {
-        if let Some(loc) = scan_line(line, offset) {
-            locations.push(loc);
-        }
-        offset += line.len();
-    }
-    locations
+    YamlPins::parse(text)
+        .unwrap_or_default()
+        .actions
+        .into_iter()
+        .filter_map(locate)
+        .collect()
 }
 
-/// Scan a single line; returns the directive iff it parses cleanly and its
-/// ref is version-like.
-fn scan_line(line: &str, line_offset: usize) -> Option<UsesLocation> {
-    // `inner_start` is the byte offset (within `line`) of the first content
-    // char; `inner_end` is one past the last (so `[inner_start, inner_end)` is
-    // the value, quotes and trailing comment excluded).
-    let (inner_start, inner_end) = scalar_value_bounds(line, "uses:")?;
-    let inner = line.get(inner_start..inner_end)?;
-
-    let at_pos = inner.find('@')?;
-    let name = &inner[..at_pos];
-    let git_ref = &inner[at_pos + 1..];
-
-    // Must be `owner/repo` or `owner/repo/...` — single-segment names are
-    // not valid GitHub action references. (Empty `name` fails this check
-    // because `"".contains('/')` is false; empty `git_ref` is rejected by
-    // `is_version_ref("")` below — no separate is_empty check needed.)
-    if !name.contains('/') {
+fn locate((inner, start): (&str, usize)) -> Option<UsesLocation> {
+    let (name, git_ref) = inner.split_once('@')?;
+    if !name.contains('/') || !is_version_ref(git_ref) {
         return None;
     }
-    if !is_version_ref(git_ref) {
-        return None;
-    }
-
-    let ref_start_byte = line_offset + inner_start + at_pos + 1;
-    let ref_end_byte = line_offset + inner_end;
-
     Some(UsesLocation {
         name: name.to_owned(),
         current_ref: git_ref.to_owned(),
-        ref_start: ref_start_byte,
-        ref_end: ref_end_byte,
+        ref_start: start + name.len() + 1,
+        ref_end: start + inner.len(),
     })
 }
 
@@ -181,6 +141,19 @@ mod tests {
     }
 
     #[test]
+    fn workflow_paths_ignore_script_examples_and_inputs_and_keep_byte_offsets() {
+        let text = "name: 알림🦀\r\njobs:\r\n  build:\r\n    steps:\r\n      - run: |\r\n          - uses: example/fake@v1\r\n      - \"uses\": 'org/real@v2'\r\n        with:\r\n          uses: also/fake@v2\r\n      - { uses: org/real@v3 }\r\n  reusable:\r\n    uses: org/repo/.github/workflows/a.yml@v4\r\n";
+        let refs: Vec<_> = scan(text)
+            .into_iter()
+            .map(|p| &text[p.ref_start..p.ref_end])
+            .collect();
+        assert_eq!(refs, ["v2", "v3", "v4"]);
+        let action = "runs:\n  using: composite\n  steps:\n    - uses: org/real@v2\n";
+        assert_eq!(scan(action).len(), 1);
+        assert!(WorkflowManifest::parse("jobs: [invalid").is_err());
+    }
+
+    #[test]
     fn scan_multiple_lines() {
         let yaml = concat!(
             "jobs:\n  test:\n    steps:\n",
@@ -214,7 +187,7 @@ mod tests {
     #[test]
     fn parse_workflow_manifest_collects_dependency_spec() {
         let yaml = "      - uses: actions/checkout@v5\n";
-        let m = WorkflowManifest::parse(yaml);
+        let m = WorkflowManifest::parse(yaml).unwrap();
         assert_eq!(m.dependencies.len(), 1);
         assert_eq!(m.dependencies[0].name, "actions/checkout");
         assert_eq!(m.dependencies[0].current_req, "v5");

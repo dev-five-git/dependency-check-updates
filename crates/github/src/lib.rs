@@ -1,7 +1,7 @@
 //! GitHub Actions ecosystem support for dependency-check-updates.
 //!
 //! Handles `.github/workflows/*.yml` / `*.yaml` and composite `action.yml`
-//! files. Parses `uses: owner/repo[/path]@ref` directives via line-based
+//! files. Parses `uses: owner/repo[/path]@ref` directives via event-based
 //! scanning (full YAML round-tripping would clobber comments, anchors, and
 //! whitespace), resolves the latest tag from the GitHub Tags API, and applies
 //! surgical byte-range patches that touch only the version ref.
@@ -42,10 +42,12 @@ pub struct GitHubHandler;
 
 impl ManifestHandler for GitHubHandler {
     fn parse(&self, text: &str, path: &Path) -> Result<ParsedManifest, DcuError> {
-        let mut dependencies = WorkflowManifest::parse(text).dependencies;
-        dependencies.extend(dependency_check_updates_docker::yaml_image_dependencies(
-            text,
-        ));
+        let dependencies = WorkflowManifest::parse(text)
+            .map_err(|detail| DcuError::ManifestParse {
+                path: path.to_path_buf(),
+                detail,
+            })?
+            .dependencies;
 
         Ok(ParsedManifest {
             manifest_ref: ManifestRef {
@@ -57,22 +59,18 @@ impl ManifestHandler for GitHubHandler {
     }
 
     fn apply_updates(&self, text: &str, updates: &[PlannedUpdate]) -> Result<String, DcuError> {
-        // Each scanner knows only its own key, so an update is handed to the
-        // one that located it. Applying them in two passes is safe because the
-        // two byte ranges never overlap — a line carries either `uses:` or
-        // `image:`, never both — and each pass re-scans the text it receives.
+        // Recompute byte offsets after action refs have changed length.
         let (image_updates, action_updates): (Vec<_>, Vec<_>) = updates
             .iter()
             .cloned()
             .partition(|update| update.section == DependencySection::DockerImage);
 
-        // `WorkflowPatcher::apply` only fails on overlapping patches, which the
-        // line-by-line scanner can never produce (each `uses:` ref occupies a
-        // distinct, byte-disjoint span and every update consumes a location at
-        // most once). The error arm is therefore unreachable through this path.
         let patched =
             WorkflowPatcher::apply(text, &action_updates).expect("workflow patches never overlap");
 
+        if image_updates.is_empty() {
+            return Ok(patched);
+        }
         dependency_check_updates_docker::apply_yaml_image_updates(&patched, &image_updates)
     }
 }

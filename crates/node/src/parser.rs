@@ -66,38 +66,22 @@ impl PackageJsonManifest {
     }
 }
 
-const SKIP_PREFIXES: &[&str] = &[
-    "workspace:",
-    "npm:",
-    "git+",
-    "git:",
-    "github:",
-    "bitbucket:",
-    "gitlab:",
-    "gist:",
-    "http:",
-    "https:",
-    "file:",
-    "link:",
-    "catalog:",
-    "portal:",
-    "patch:",
-];
-
-/// Check if a dependency value is a resolvable version spec.
-///
-/// Filters out non-semver specifiers like workspace protocols, npm aliases,
-/// git URLs, file paths, and link protocols. Also filters out unresolvable
-/// "always-newest" specifiers like `latest`, `*`, `x`, and `X`, since
-/// updating those would be a no-op (they already mean "the latest version").
+/// Only registry semver specs participate in version selection. A digit in a
+/// git ref, a tarball path or a dist-tag is not a package version.
 fn is_version_spec(value: &str) -> bool {
-    let trimmed = value.trim();
-    if matches!(trimmed, "latest" | "*" | "x" | "X" | "") {
-        return false;
+    let spec = value.trim();
+    // Most manifests use plain dotted numbers or a single caret/tilde.
+    // Avoid building an npm range for these straightforward versions.
+    let numeric = spec.strip_prefix(['^', '~', '=']).unwrap_or(spec);
+    if numeric.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return numeric
+            .split('.')
+            .enumerate()
+            .all(|(i, part)| i < 3 && !part.is_empty());
     }
-    !SKIP_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+    !matches!(spec, "" | "*" | "x" | "X")
+        && !spec.contains(['/', '\\', ':', '#', '@'])
+        && node_semver::Range::parse(spec).is_ok()
 }
 
 /// Errors from package.json parsing.
@@ -333,6 +317,20 @@ mod tests {
         let manifest = PackageJsonManifest::parse(json).unwrap();
         assert_eq!(manifest.dependencies.len(), 1);
         assert_eq!(manifest.dependencies[0].name, survivor);
+    }
+
+    #[rstest]
+    #[case("../vendor/is-number-1.0.0.tgz")]
+    #[case(r".\vendor\lib-1.0.0.tgz")]
+    #[case("jonschlinkert/is-number#v1.0.0")]
+    #[case("1owner/pkg")]
+    #[case("next-1")]
+    #[case("v1.0.0.tgz")]
+    #[case("1.0.0.tgz")]
+    #[case("1.0.0.1")]
+    #[case("^1..0")]
+    fn ignores_non_registry_versions_with_digits(#[case] spec: &str) {
+        assert!(!is_version_spec(spec));
     }
 
     #[test]

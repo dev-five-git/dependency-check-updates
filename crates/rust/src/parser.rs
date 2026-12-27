@@ -365,7 +365,7 @@ fn resolve_path_dep_version(manifest_dir: &Path, dep_path: &str) -> Option<Strin
 
     match package_version(&doc)? {
         PackageVersion::Literal(v) => Some(v),
-        PackageVersion::Inherited => resolve_workspace_version(&crate_dir),
+        PackageVersion::Inherited => resolve_workspace_version(&crate_dir, &doc),
     }
 }
 
@@ -395,29 +395,34 @@ fn is_workspace_inherited(item: &Item) -> bool {
     workspace.unwrap_or(false)
 }
 
-/// Walk up from `crate_dir` to find the nearest workspace root and read its
-/// `[workspace.package].version` (the value a crate inherits via
-/// `version.workspace = true`).
-fn resolve_workspace_version(crate_dir: &Path) -> Option<String> {
-    let mut dir = std::fs::canonicalize(crate_dir).ok()?;
-    loop {
-        let cargo_path = dir.join("Cargo.toml");
-        if let Ok(text) = std::fs::read_to_string(&cargo_path)
-            && let Ok(doc) = text.parse::<DocumentMut>()
-            && let Some(version) = doc
-                .get("workspace")
-                .and_then(Item::as_table)
-                .and_then(|w| w.get("package"))
-                .and_then(Item::as_table)
-                .and_then(|p| p.get("version"))
-                .and_then(Item::as_str)
-        {
-            return Some(version.to_owned());
-        }
-        if !dir.pop() {
-            return None;
+fn workspace_version(doc: &DocumentMut) -> Option<String> {
+    doc.get("workspace")?
+        .get("package")?
+        .get("version")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// An explicit workspace is relative to the member itself. When Cargo searches
+/// ancestors, the first workspace boundary ends the search even without a version.
+fn resolve_workspace_version(crate_dir: &Path, member: &DocumentMut) -> Option<String> {
+    if let Some(path) = member.get("package")?.get("workspace") {
+        let root = crate_dir.join(path.as_str()?);
+        let text = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
+        return workspace_version(&text.parse().ok()?);
+    }
+    if member.get("workspace").is_some() {
+        return workspace_version(member);
+    }
+    for dir in crate_dir.canonicalize().ok()?.ancestors().skip(1) {
+        if let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) {
+            let doc = text.parse::<DocumentMut>().ok()?;
+            if doc.get("workspace").is_some() {
+                return workspace_version(&doc);
+            }
         }
     }
+    None
 }
 
 /// Errors from Cargo.toml operations.
@@ -821,6 +826,58 @@ features = []
 
     use tempfile::TempDir;
 
+    #[rstest]
+    #[case::explicit("workspace = '../central'", Some("1.2.3"))]
+    #[case::missing("workspace = '../missing'", None)]
+    #[case::nested_boundary("[workspace]", None)]
+    #[case::own_root("[workspace.package]\nversion='4.5.6'", Some("4.5.6"))]
+    fn inherited_version_respects_member_workspace(
+        #[case] extra: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace.package]\nversion='9.8.7'",
+        );
+        write_file(
+            tmp.path(),
+            "central/Cargo.toml",
+            "[workspace]\nmembers=['../shared']\n[workspace.package]\nversion='1.2.3'",
+        );
+        write_file(
+            tmp.path(),
+            "shared/Cargo.toml",
+            &format!("[package]\nname='shared'\nversion.workspace=true\n{extra}"),
+        );
+        assert_eq!(
+            resolve_path_dep_version(tmp.path(), "shared").as_deref(),
+            expected
+        );
+    }
+
+    #[test]
+    fn inherited_version_stops_at_the_first_workspace() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace.package]\nversion='9.8.7'",
+        );
+        write_file(
+            tmp.path(),
+            "nested/Cargo.toml",
+            "[workspace]\nmembers=['member']",
+        );
+        write_file(
+            tmp.path(),
+            "nested/member/Cargo.toml",
+            "[package]\nname='member'\nversion.workspace=true",
+        );
+        assert_eq!(resolve_path_dep_version(tmp.path(), "nested/member"), None);
+    }
+
     /// Write `content` to `<dir>/<rel>`, creating parent directories.
     fn write_file(dir: &Path, rel: &str, content: &str) {
         let path = dir.join(rel);
@@ -1107,7 +1164,11 @@ features = []
         let tmp = TempDir::new().unwrap();
 
         assert!(
-            resolve_workspace_version(tmp.path()).is_none(),
+            resolve_workspace_version(
+                tmp.path(),
+                &"[package]\nversion.workspace = true".parse().unwrap()
+            )
+            .is_none(),
             "expected no workspace root above a bare temp directory"
         );
     }

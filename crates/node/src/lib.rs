@@ -8,16 +8,17 @@
 mod parser;
 mod patcher;
 mod registry;
+mod workspace;
 
 use std::path::Path;
 
 use dependency_check_updates_core::manifest::{ManifestHandler, ParsedManifest};
-use dependency_check_updates_core::patch::Patch;
 use dependency_check_updates_core::{DcuError, ManifestKind, ManifestRef, PlannedUpdate};
 
 use parser::PackageJsonManifest;
 use patcher::JsonPatcher;
 pub use registry::NpmRegistry;
+pub use workspace::NpmWorkspaces;
 
 /// Node.js manifest handler for `package.json` files.
 pub struct NodeHandler;
@@ -39,24 +40,7 @@ impl ManifestHandler for NodeHandler {
     }
 
     fn apply_updates(&self, text: &str, updates: &[PlannedUpdate]) -> Result<String, DcuError> {
-        // Use scan_for_updates: skips full JSON parse, only locates deps we need.
-        let locations = JsonPatcher::scan_for_updates(text, updates);
-
-        let patches: Vec<Patch> = updates
-            .iter()
-            .filter_map(|update| {
-                locations
-                    .iter()
-                    .find(|loc| loc.name == update.name && loc.section == update.section)
-                    .map(|loc| Patch {
-                        start: loc.value_start,
-                        end: loc.value_end,
-                        new_value: update.to.clone(),
-                    })
-            })
-            .collect();
-
-        JsonPatcher::apply_patches(text, &patches).map_err(|e| DcuError::PatchFailed {
+        JsonPatcher::apply(text, updates).map_err(|e| DcuError::PatchFailed {
             path: std::path::PathBuf::from("package.json"),
             detail: e.to_string(),
         })

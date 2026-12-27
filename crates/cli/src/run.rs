@@ -10,7 +10,7 @@ use dependency_check_updates_core::{
 };
 use dependency_check_updates_docker::{ComposeHandler, DockerRegistry, DockerfileHandler};
 use dependency_check_updates_github::{GitHubActionsRegistry, GitHubHandler};
-use dependency_check_updates_node::NodeHandler;
+use dependency_check_updates_node::{NodeHandler, NpmWorkspaces};
 use dependency_check_updates_python::{PyPiRegistry, PythonHandler};
 use dependency_check_updates_rust::{CratesIoRegistry, RustHandler};
 
@@ -420,6 +420,14 @@ where
     let mut manifests = Scanner::discover(root, cli.manifest.as_deref(), cli.deep)?;
     let documents =
         project::load_with_discovery(&manifests, root, cli.deep && cli.manifest.is_none())?;
+    let npm_workspaces = NpmWorkspaces::discover(
+        root,
+        documents
+            .values()
+            .filter(|d| d.path.ends_with("package.json"))
+            .map(|d| (d.path.as_path(), d.text.as_str())),
+        cli.deep && cli.manifest.is_none(),
+    )?;
     // Discovery already sorts paths. Only context expansion can add new files.
     let mut additional = Vec::new();
     for document in documents.values() {
@@ -478,6 +486,7 @@ where
         if manifest_ref.kind == ManifestKind::PackageJson
             && let Some(document) = &document
         {
+            npm_workspaces.retain_external(&manifest_ref.path, &mut parsed.dependencies);
             parsed.dependencies.extend(document.dependencies());
         }
         let total_deps = parsed.dependencies.len();
@@ -1127,6 +1136,31 @@ pub(crate) fn source_entry<'a>(job: &ManifestJob<'a>, index: usize) -> Option<&'
     job.sources.get(index.checked_sub(first_project)?).copied()
 }
 
+fn outside_python_range(kind: ManifestKind, requirement: &str, selected: Option<&str>) -> bool {
+    use pep440_rs::{Operator, Version, VersionSpecifiers};
+
+    kind == ManifestKind::PyProjectToml
+        && requirement.parse::<VersionSpecifiers>().is_ok_and(|range| {
+            // Keep newer exact pins and lower bounds current when a downgrade is skipped.
+            let preserved = range.len() > 1
+                || range.iter().any(|spec| {
+                    matches!(
+                        spec.operator(),
+                        Operator::LessThan
+                            | Operator::LessThanEqual
+                            | Operator::GreaterThan
+                            | Operator::NotEqual
+                            | Operator::NotEqualStar
+                            | Operator::EqualStar
+                    )
+                });
+            preserved
+                && selected
+                    .and_then(|v| v.parse::<Version>().ok())
+                    .is_some_and(|version| !range.contains(&version))
+        })
+}
+
 pub(crate) fn report_rows(
     job: &ManifestJob,
     resolved: &[(usize, Result<ResolvedVersion, DcuError>)],
@@ -1137,6 +1171,7 @@ pub(crate) fn report_rows(
 ) -> Vec<ProjectRow> {
     // Results are in declaration order but may have gaps. Plans can be
     // filtered or reordered by compatibility checks, so index those by pin.
+    let kind = job.manifest_ref.kind;
     let mut results = resolved.iter().peekable();
     let mut planned = std::collections::HashMap::with_capacity(updates.len());
     for update in updates {
@@ -1183,6 +1218,12 @@ pub(crate) fn report_rows(
             {
                 status = Status::Unverified;
                 reason = Some("no candidate for requested target".into());
+            }
+            if status == Status::Current
+                && outside_python_range(kind, &dep.current_req, selected.as_deref())
+            {
+                status = Status::Blocked;
+                reason = Some("selected version is outside the Python requirement".into());
             }
             let compatibility = compatibility.filter(|_| {
                 project_section(dep.section) && crate::compatibility::related(&dep.name)
@@ -1603,6 +1644,160 @@ mod tests {
         ] {
             assert!(diagnostic_message(&error).contains("specific detail"));
         }
+    }
+
+    #[tokio::test]
+    async fn npm_workspace_context_protects_local_links_in_all_scan_modes() {
+        use crate::tool_registry::Endpoints;
+        use clap::Parser;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            npm: server.uri(),
+            ..Endpoints::default()
+        });
+        for name in ["outside", "mismatch"] {
+            Mock::given(path(format!("/{name}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"dist-tags": {"latest":"7.0.0"}})),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+        }
+        for flags in [
+            vec!["dcu", "-u", "-d", "--fail-on-incomplete"],
+            vec![
+                "dcu",
+                "-u",
+                "--manifest",
+                "packages/app/package.json",
+                "--fail-on-incomplete",
+            ],
+            vec!["dcu", "-u", "--fail-on-incomplete"],
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let root_text = r#"{"name":"root","workspaces":{"packages":["./packages/*/","!packages/excluded"]},"dependencies":{"local":"1.0.0"}}"#;
+            std::fs::write(root.join("package.json"), root_text).unwrap();
+            for (directory, name) in [
+                ("local", "local"),
+                ("excluded", "outside"),
+                ("other", "mismatch"),
+            ] {
+                let dir = root.join("packages").join(directory);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join("package.json"),
+                    format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+                )
+                .unwrap();
+            }
+            let dir = root.join("packages/app");
+            std::fs::create_dir_all(&dir).unwrap();
+            let app = dir.join("package.json");
+            let app_text =
+                r#"{"dependencies":{"local":"^1.0.0","outside":"1.0.0","mismatch":"^2.0.0"}}"#;
+            std::fs::write(&app, app_text).unwrap();
+            let cli = Cli::parse_from(flags);
+            let report = execute_at(&cli, root, &registry, false).await.unwrap();
+            assert!(!report.incomplete());
+            let targeted = cli.deep || cli.manifest.is_some();
+            assert_eq!(report.summary().updated, if targeted { 2 } else { 0 });
+            assert_eq!(
+                std::fs::read_to_string(root.join("package.json")).unwrap(),
+                root_text
+            );
+            let expected = if targeted {
+                r#"{"dependencies":{"local":"^1.0.0","outside":"7.0.0","mismatch":"^7.0.0"}}"#
+            } else {
+                app_text
+            };
+            assert_eq!(std::fs::read_to_string(app).unwrap(), expected);
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn python_preserved_bounds_only_block_excluded_releases() {
+        use crate::tool_registry::Endpoints;
+        use clap::Parser;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        for (package, version) in [
+            ("requests", "2.34.2"),
+            ("setuptools", "80.0.1"),
+            ("ruff", "0.14.0"),
+        ] {
+            Mock::given(path(format!("/{package}/json")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"info":{"version":version}})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            pypi: server.uri(),
+            ..Endpoints::default()
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let pyproject = temp.path().join("pyproject.toml");
+        let text = concat!(
+            "[build-system]\nrequires=['setuptools==40.*','setuptools!=80.*','setuptools==80.*','setuptools!=40.*']\n",
+            "[project]\ndependencies=['requests>=2.0,<2.1','requests>=2.0,<3.0',",
+            "'requests!=2.34.2','requests!=2.34.1','requests==3.0','requests>=3.0','requests~=3.0',",
+            "'ruff<0.1','ruff<=0.14','ruff>0.14','ruff<0.15']\n",
+        );
+        std::fs::write(&pyproject, text).unwrap();
+        let cli = Cli::parse_from([
+            "dcu",
+            "-u",
+            "--fail-on-incomplete",
+            "--format",
+            "json-report",
+        ]);
+        let report = execute_at(&cli, temp.path(), &registry, false)
+            .await
+            .unwrap();
+        assert!(report.incomplete());
+        let json = report.json(cli.format).unwrap();
+        let items = json["items"].as_array().unwrap();
+        let blocked = [
+            "==40.*",
+            "!=80.*",
+            ">=2.0,<2.1",
+            "!=2.34.2",
+            "<0.1",
+            ">0.14",
+        ];
+        let current = [
+            "==80.*",
+            "!=40.*",
+            ">=2.0,<3.0",
+            "!=2.34.1",
+            "==3.0",
+            ">=3.0",
+            "~=3.0",
+            "<=0.14",
+            "<0.15",
+        ];
+        assert_eq!(items.len(), blocked.len() + current.len());
+        for row in items {
+            let req = row["from"].as_str().unwrap();
+            if blocked.contains(&req) {
+                assert_eq!(row["status"], "blocked", "{req}");
+                assert!(row["reason"].as_str().unwrap().contains("outside"));
+            } else {
+                assert!(current.contains(&req));
+                assert_eq!(row["status"], "current", "{req}");
+            }
+            assert!(row["to"].is_null());
+        }
+        assert_eq!(std::fs::read_to_string(pyproject).unwrap(), text);
     }
 
     #[tokio::test]

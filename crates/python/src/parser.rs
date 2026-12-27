@@ -342,7 +342,7 @@ fn parse_pep508_spec(spec: &str, section: DependencySection) -> Option<Dependenc
         return None; // `*`, `==*`, etc. already mean "any version"
     }
     if section == DependencySection::BuildDependencies
-        && (rest.contains('*') || rest.parse::<pep440_rs::VersionSpecifiers>().is_err())
+        && rest.parse::<pep440_rs::VersionSpecifiers>().is_err()
     {
         return None;
     }
@@ -546,8 +546,13 @@ mod tests {
         2,
         Some((Some("maturin"), Some(">=1.17.1,<2.0"), Some(DependencySection::BuildDependencies))),
     )]
+    #[case::build_wildcard_prefixes(
+        "[build-system]\nrequires = ['setuptools==40.*', 'wheel!=1.*']\n",
+        2,
+        Some((Some("setuptools"), Some("==40.*"), Some(DependencySection::BuildDependencies))),
+    )]
     #[case::invalid_build_requirement_array(
-        "[build-system]\nrequires = [123, {version='1'}, '', 'wheel', 'bad==*', 'bad==1.*', 'bad>=oops1', 'bad[extra>=1', 'bad[;]>=1234', 'local @ https://example.com/file.whl']\n",
+        "[build-system]\nrequires = [123, {version='1'}, '', 'wheel', 'bad==*', 'bad>=1.*', 'bad>=oops1', 'bad[extra>=1', 'bad[;]>=1234', 'local @ https://example.com/file.whl']\n",
         0,
         None
     )]

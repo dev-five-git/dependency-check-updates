@@ -1,337 +1,166 @@
-//! Surgical byte-range JSON patch engine for format-preserving updates.
-//!
-//! Instead of re-serializing JSON (which destroys formatting), this module
-//! finds the exact byte positions of dependency version strings in the original
-//! text and replaces only those bytes.
+//! Locate string values using borrowed JSON tokens so only the original
+//! dependency bytes are replaced. Section and package keys are decoded.
+
+use std::collections::HashMap;
+use std::fmt;
 
 use dependency_check_updates_core::patch::{Patch, apply_byte_patches};
 use dependency_check_updates_core::{DependencySection, PlannedUpdate};
+use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+use serde_json::value::RawValue;
 
 use crate::parser::DEPENDENCY_SECTIONS;
 
-/// A located version string within the JSON text.
-#[derive(Debug)]
-pub struct VersionLocation {
-    /// The dependency section this belongs to.
-    pub section: DependencySection,
-    /// The package name.
-    pub name: String,
-    /// Byte offset of the first character INSIDE the quotes (after opening `"`).
-    pub value_start: usize,
-    /// Byte offset of the closing quote `"` (exclusive end of value content).
-    pub value_end: usize,
-}
-
-/// Errors from the patch engine.
 #[derive(Debug, thiserror::Error)]
-pub enum PatchError {
-    /// JSON failed to parse during a full-document scan. Only the test-only
-    /// [`JsonPatcher::scan_version_locations`] performs that parse; the
-    /// production path ([`JsonPatcher::scan_for_updates`]) is infallible.
-    #[cfg(test)]
-    #[error("failed to scan JSON: {0}")]
-    ScanFailed(String),
-    #[error("overlapping patches detected")]
-    OverlappingPatches,
-    #[error("patched output is not valid JSON: {0}")]
-    ValidationFailed(String),
+pub(crate) enum PatchError {
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Patches(#[from] dependency_check_updates_core::patch::PatchError),
+    #[error("expected exactly one matching entry for {0}")]
+    Target(String),
 }
 
-impl From<dependency_check_updates_core::patch::PatchError> for PatchError {
-    fn from(value: dependency_check_updates_core::patch::PatchError) -> Self {
-        match value {
-            dependency_check_updates_core::patch::PatchError::OverlappingPatches => {
-                Self::OverlappingPatches
+// A plain HashMap deserializer would silently accept duplicate keys. A duplicate
+// section or dependency makes the location of the intended edit ambiguous.
+type Index<'keys, 'de> = HashMap<&'keys str, Option<&'de RawValue>>;
+
+struct Fields<'keys, 'de>(Index<'keys, 'de>);
+
+#[derive(serde::Deserialize)]
+struct JsonString<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+impl<'keys, 'de> Visitor<'de> for Fields<'keys, 'de> {
+    type Value = Index<'keys, 'de>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object with unique keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+        // A sparse plan needs only its own key slots. Unrelated values can
+        // be skipped without allocating a string or a map entry.
+        while let Some(JsonString(key)) = map.next_key()? {
+            let Some(slot) = self.0.get_mut(key.as_ref()) else {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            };
+            if slot.replace(map.next_value()?).is_some() {
+                return Err(A::Error::custom("duplicate JSON key"));
             }
         }
+        Ok(self.0)
     }
 }
 
-/// Format-preserving JSON patcher.
-pub struct JsonPatcher;
+fn fields<'keys, 'de>(
+    text: &'de str,
+    names: impl Iterator<Item = &'keys str>,
+) -> Result<Index<'keys, 'de>, serde_json::Error> {
+    use serde::Deserializer;
+    let wanted = names.map(|key| (key, None)).collect();
+    let mut reader = serde_json::Deserializer::from_str(text);
+    let fields = (&mut reader).deserialize_map(Fields(wanted))?;
+    reader.end()?;
+    Ok(fields)
+}
+
+#[derive(Debug)]
+struct VersionLocation {
+    section: DependencySection,
+    name: String,
+    value_start: usize,
+    value_end: usize,
+}
+
+pub(crate) struct JsonPatcher;
 
 impl JsonPatcher {
-    /// Scan the raw JSON text to find byte positions of all dependency version values.
-    ///
-    /// Test-only: the production path uses [`JsonPatcher::scan_for_updates`],
-    /// which scans only the deps being updated. This full-document variant is
-    /// retained purely to exercise the byte-scanning helpers in isolation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the JSON cannot be parsed or section positions cannot be found.
-    #[cfg(test)]
-    pub fn scan_version_locations(text: &str) -> Result<Vec<VersionLocation>, PatchError> {
-        let parsed: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| PatchError::ScanFailed(e.to_string()))?;
-
-        let mut locations = Vec::new();
-
-        for &(section, section_key) in DEPENDENCY_SECTIONS {
-            if let Some(serde_json::Value::Object(deps)) = parsed.get(section_key) {
-                let Some((obj_start, obj_end)) = find_section_bounds(text, section_key) else {
-                    continue;
-                };
-
-                // For each dependency in this section, find its value position
-                for (dep_name, dep_value) in deps {
-                    if let Some(version_str) = dep_value.as_str()
-                        && let Some(loc) = find_dep_value_position(
-                            text,
-                            obj_start,
-                            obj_end,
-                            dep_name,
-                            version_str,
-                            section,
-                        )
-                    {
-                        locations.push(loc);
-                    }
-                }
+    /// Index the immediate keys of each requested section once. Locations
+    /// come back in plan order so applying them needs no second lookup.
+    fn scan_for_updates(
+        text: &str,
+        updates: &[PlannedUpdate],
+    ) -> Result<Vec<VersionLocation>, PatchError> {
+        let root = fields(text, DEPENDENCY_SECTIONS.iter().map(|(_, key)| *key))?;
+        let mut sections = HashMap::new();
+        for &(section, key) in DEPENDENCY_SECTIONS {
+            if let Some(raw) = root[key]
+                && updates.iter().any(|u| u.section == section)
+            {
+                let names = updates
+                    .iter()
+                    .filter(|u| u.section == section)
+                    .map(|u| u.name.as_str());
+                sections.insert(section, fields(raw.get(), names)?);
             }
-        }
-
-        Ok(locations)
-    }
-
-    /// Find byte positions of specific dependencies without a full JSON parse.
-    ///
-    /// This is an optimized path for `apply_updates` where we already know which
-    /// deps to look for. Scans only the relevant sections and deps, avoiding
-    /// the cost of deserializing the entire JSON document.
-    ///
-    /// Infallible: deps whose section or value cannot be located are simply
-    /// omitted from the result.
-    #[must_use]
-    pub fn scan_for_updates(text: &str, updates: &[PlannedUpdate]) -> Vec<VersionLocation> {
-        use std::collections::HashMap;
-
-        if updates.is_empty() {
-            return Vec::new();
-        }
-
-        // Group updates by section for targeted scanning
-        let mut by_section: HashMap<DependencySection, Vec<&PlannedUpdate>> = HashMap::new();
-        for update in updates {
-            by_section.entry(update.section).or_default().push(update);
         }
 
         let mut locations = Vec::with_capacity(updates.len());
-
-        for &(section, section_key) in DEPENDENCY_SECTIONS {
-            let Some(section_updates) = by_section.get(&section) else {
-                continue;
-            };
-
-            let Some((obj_start, obj_end)) = find_section_bounds(text, section_key) else {
-                continue;
-            };
-
-            // Only scan for deps we need to update
-            for update in section_updates {
-                if let Some(loc) = find_dep_value_position(
-                    text,
-                    obj_start,
-                    obj_end,
-                    &update.name,
-                    &update.from,
-                    section,
-                ) {
-                    locations.push(loc);
-                }
+        for update in updates {
+            let raw = sections
+                .get(&update.section)
+                .and_then(|section| section[update.name.as_str()])
+                .ok_or_else(|| PatchError::Target(update.name.clone()))?
+                .get();
+            if serde_json::from_str::<JsonString>(raw)?.0 != update.from {
+                return Err(PatchError::Target(update.name.clone()));
             }
+            // &RawValue is borrowed directly from text, including both quotes.
+            // Use the raw length, even if JSON escapes made the decoded value shorter.
+            let start = raw.as_ptr().addr() - text.as_ptr().addr();
+            locations.push(VersionLocation {
+                section: update.section,
+                name: update.name.clone(),
+                value_start: start + 1,
+                value_end: start + raw.len() - 1,
+            });
         }
-
-        locations
+        Ok(locations)
     }
 
-    /// Apply patches to the original text, replacing version strings.
-    ///
-    /// Delegates the byte-range mechanics (sort-descending, overlap check,
-    /// in-place `replace_range`) to the shared
-    /// [`apply_byte_patches`] primitive, then re-validates the resulting text
-    /// as JSON — the JSON-specific check that the YAML patcher does not need.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PatchError::OverlappingPatches`] (via the `From` impl on the
-    /// core [`PatchError`](dependency_check_updates_core::patch::PatchError))
-    /// if any two patches touch the same byte range, or
-    /// [`PatchError::ValidationFailed`] if the patched output is not valid
-    /// JSON.
-    pub fn apply_patches(original: &str, patches: &[Patch]) -> Result<String, PatchError> {
-        let result = apply_byte_patches(original, patches)?;
+    #[cfg(test)]
+    fn scan_version_locations(text: &str) -> Result<Vec<VersionLocation>, PatchError> {
+        let manifest = crate::parser::PackageJsonManifest::parse(text).unwrap();
+        let updates: Vec<_> = manifest
+            .dependencies
+            .into_iter()
+            .map(|dep| PlannedUpdate {
+                name: dep.name,
+                section: dep.section,
+                from: dep.current_req,
+                to: String::new(),
+            })
+            .collect();
+        Self::scan_for_updates(text, &updates)
+    }
 
-        // Verify the result is still valid JSON. `IgnoredAny` drives the same
-        // `serde_json` parser as `Value` (so it catches the same structural
-        // breakage a misformed patch could introduce) but discards every
-        // token instead of materialising a transient `Value`/`Map`/`Vec`
-        // tree — saving hundreds of allocations on a multi-KB package.json.
-        serde_json::from_str::<serde::de::IgnoredAny>(&result)
-            .map_err(|e| PatchError::ValidationFailed(e.to_string()))?;
-
+    pub(crate) fn apply(text: &str, updates: &[PlannedUpdate]) -> Result<String, PatchError> {
+        let locations = Self::scan_for_updates(text, updates)?;
+        let patches: Vec<_> = locations
+            .iter()
+            .zip(updates)
+            .map(|(loc, update)| Patch {
+                start: loc.value_start,
+                end: loc.value_end,
+                new_value: update.to.clone(),
+            })
+            .collect();
+        let result = apply_byte_patches(text, &patches)?;
+        let parsed: serde_json::Value = serde_json::from_str(&result)?;
+        for (loc, update) in locations.iter().zip(updates) {
+            if parsed[loc.section.label()][&loc.name].as_str() != Some(&update.to) {
+                return Err(PatchError::Target(loc.name.clone()));
+            }
+        }
         Ok(result)
     }
-}
 
-/// Find the byte range `(obj_start, obj_end)` of a dependency-section object
-/// in the raw JSON text.
-///
-/// Returns `None` if the section key cannot be located, the opening `{` is
-/// missing, or the matching `}` is missing.
-fn find_section_bounds(text: &str, section_key: &str) -> Option<(usize, usize)> {
-    let section_key_pos = find_json_key_position(text, section_key, 0)?;
-    let search_from = section_key_pos + section_key.len() + 2; // skip past `"key"`
-    let obj_start = find_char_skipping_strings(text, '{', search_from)?;
-    let obj_end = find_matching_brace(text, obj_start)?;
-    Some((obj_start, obj_end))
-}
-
-/// Find the byte position of a JSON key string in the text.
-///
-/// Searches for `"key"` as a JSON key (followed by `:`), starting from `from`.
-fn find_json_key_position(text: &str, key: &str, from: usize) -> Option<usize> {
-    let needle = format!("\"{key}\"");
-    let mut pos = from;
-
-    while pos + needle.len() <= text.len() {
-        if let Some(found) = text[pos..].find(&needle) {
-            let abs_pos = pos + found;
-            // Verify this is a key (followed by optional whitespace then `:`)
-            let after = abs_pos + needle.len();
-            if find_char_skipping_whitespace(text, ':', after).is_some() {
-                return Some(abs_pos);
-            }
-            pos = abs_pos + 1;
-        } else {
-            break;
-        }
-    }
-
-    None
-}
-
-/// Find the next occurrence of `ch` skipping whitespace.
-///
-/// Scans only the leading whitespace run: it stops at the first non-whitespace
-/// character and returns its offset only if it is `ch`. Written as an iterator
-/// chain (rather than a loop with early returns) so every branch is a single
-/// covered expression.
-fn find_char_skipping_whitespace(text: &str, ch: char, from: usize) -> Option<usize> {
-    text[from..]
-        .char_indices()
-        .take_while(|(_, c)| *c == ch || c.is_whitespace())
-        .find(|(_, c)| *c == ch)
-        .map(|(i, _)| from + i)
-}
-
-/// Find the next occurrence of `ch` outside of JSON strings, starting from `from`.
-fn find_char_skipping_strings(text: &str, ch: char, from: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut i = from;
-    let mut in_string = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' {
-                i += 2; // skip escaped character
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-        } else if b == b'"' {
-            in_string = true;
-        } else if b == ch as u8 {
-            return Some(i);
-        }
-        i += 1;
-    }
-
-    None
-}
-
-/// Find the matching closing brace for an opening brace at `open_pos`.
-///
-/// Correctly handles nested braces and JSON strings with escaped characters.
-fn find_matching_brace(text: &str, open_pos: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.get(open_pos) != Some(&b'{') {
-        return None;
-    }
-
-    let mut depth = 0i32;
-    let mut i = open_pos;
-    let mut in_string = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-        } else {
-            match b {
-                b'"' => in_string = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-
-    None
-}
-
-/// Find the byte position of a dependency's version value within a section span.
-fn find_dep_value_position(
-    text: &str,
-    section_start: usize,
-    section_end: usize,
-    dep_name: &str,
-    version_str: &str,
-    section: DependencySection,
-) -> Option<VersionLocation> {
-    let section_text = &text[section_start..=section_end];
-
-    // Find the dep key within this section
-    let dep_key_needle = format!("\"{dep_name}\"");
-    let dep_key_offset = section_text.find(&dep_key_needle)?;
-    let abs_key_pos = section_start + dep_key_offset;
-
-    // Find the colon after the key
-    let after_key = abs_key_pos + dep_key_needle.len();
-    let colon_pos = find_char_skipping_whitespace(text, ':', after_key)?;
-
-    // Find the opening quote of the value string after the colon.
-    // Skip whitespace then expect `"`.
-    let value_quote_start = find_char_skipping_whitespace(text, '"', colon_pos + 1)?;
-
-    // The value content starts after the opening quote
-    let value_start = value_quote_start + 1;
-    let value_end = value_start + version_str.len();
-
-    // Verify the content matches
-    if text.get(value_start..value_end) == Some(version_str) {
-        Some(VersionLocation {
-            section,
-            name: dep_name.to_owned(),
-            value_start,
-            value_end,
-        })
-    } else {
-        None
+    #[cfg(test)]
+    fn apply_patches(text: &str, patches: &[Patch]) -> Result<String, PatchError> {
+        let result = apply_byte_patches(text, patches)?;
+        serde_json::from_str::<serde::de::IgnoredAny>(&result)?;
+        Ok(result)
     }
 }
 
@@ -578,29 +407,6 @@ mod tests {
         let result = JsonPatcher::apply_patches("{}", &patches);
         assert!(result.is_err());
     }
-
-    #[rstest]
-    // text, open-brace position, expected matching-`}` position.
-    #[case::flat(r#"{ "a": { "b": 1 }, "c": 2 }"#, 0, Some(26))]
-    #[case::nested_outer(r#"{ "a": { "b": {} } }"#, 0, Some(19))]
-    #[case::nested_inner(r#"{ "a": { "b": {} } }"#, 7, Some(17))]
-    #[case::string_with_braces(r#"{ "a": "}{}{", "b": 1 }"#, 0, Some(22))]
-    #[case::escaped_quotes_in_string(
-        r#"{ "key": "value with \" escaped \" quotes", "num": 1 }"#,
-        0,
-        Some(53)
-    )]
-    #[case::escaped_backslash_in_string(r#"{ "key": "val\\", "num": 1 }"#, 0, Some(27))]
-    #[case::not_a_brace("abc", 0, None)]
-    #[case::unmatched("{ unclosed", 0, None)]
-    fn find_matching_brace_cases(
-        #[case] text: &str,
-        #[case] open_pos: usize,
-        #[case] expected: Option<usize>,
-    ) {
-        assert_eq!(find_matching_brace(text, open_pos), expected);
-    }
-
     #[test]
     fn test_version_with_different_length() {
         // Version string changes length: "^1.0.0" -> "^10.0.0"
@@ -618,7 +424,7 @@ mod tests {
     fn test_scan_for_updates_basic() {
         let input = "{\n  \"dependencies\": {\n    \"react\": \"^17.0.0\"\n  }\n}\n";
         let updates = vec![update("react", "^17.0.0", "^18.2.0")];
-        let locations = JsonPatcher::scan_for_updates(input, &updates);
+        let locations = JsonPatcher::scan_for_updates(input, &updates).unwrap();
         assert_eq!(locations.len(), 1);
         assert_eq!(locations[0].name, "react");
         assert_eq!(
@@ -629,37 +435,6 @@ mod tests {
             &input[locations[0].value_start..locations[0].value_end],
             "^17.0.0"
         );
-    }
-
-    #[rstest]
-    // Each case feeds a single-update list to `scan_for_updates` against an
-    // input where the update cannot be located. The returned locations must
-    // be empty for every variant.
-    #[case::empty_updates(
-        "{\n  \"dependencies\": {\n    \"react\": \"^17.0.0\"\n  }\n}\n",
-        vec![],
-    )]
-    #[case::missing_section(
-        r#"{"dependencies": {"react": "^17.0.0"}}"#,
-        vec![PlannedUpdate {
-            name: "typescript".to_owned(),
-            section: DependencySection::DevDependencies,
-            from: "^4.0.0".to_owned(),
-            to: "^5.3.0".to_owned(),
-        }],
-    )]
-    #[case::dep_not_in_section(
-        r#"{"dependencies": {"react": "^17.0.0"}}"#,
-        vec![update("nonexistent", "^1.0.0", "^2.0.0")],
-    )]
-    #[case::version_mismatch(
-        "{\n  \"dependencies\": {\n    \"react\": \"^18.0.0\"\n  }\n}\n",
-        // `from` doesn't match the value in the JSON → no location.
-        vec![update("react", "^17.0.0", "^19.0.0")],
-    )]
-    fn scan_for_updates_returns_empty(#[case] input: &str, #[case] updates: Vec<PlannedUpdate>) {
-        let locations = JsonPatcher::scan_for_updates(input, &updates);
-        assert!(locations.is_empty());
     }
 
     #[test]
@@ -682,7 +457,7 @@ mod tests {
                 to: "^5.3.0".to_owned(),
             },
         ];
-        let locations = JsonPatcher::scan_for_updates(input, &updates);
+        let locations = JsonPatcher::scan_for_updates(input, &updates).unwrap();
         assert_eq!(locations.len(), 2);
         let react = locations.iter().find(|l| l.name == "react").unwrap();
         let ts = locations.iter().find(|l| l.name == "typescript").unwrap();
@@ -701,7 +476,7 @@ mod tests {
 "#;
         // Only update react, not lodash
         let updates = vec![update("react", "^17.0.0", "^18.2.0")];
-        let locations = JsonPatcher::scan_for_updates(input, &updates);
+        let locations = JsonPatcher::scan_for_updates(input, &updates).unwrap();
         assert_eq!(locations.len(), 1);
         assert_eq!(locations[0].name, "react");
     }
@@ -711,7 +486,7 @@ mod tests {
         let input = "{\n  \"dependencies\": {\n    \"react\": \"^17.0.0\"\n  }\n}\n";
         let expected = "{\n  \"dependencies\": {\n    \"react\": \"^18.2.0\"\n  }\n}\n";
         let updates = vec![update("react", "^17.0.0", "^18.2.0")];
-        let locations = JsonPatcher::scan_for_updates(input, &updates);
+        let locations = JsonPatcher::scan_for_updates(input, &updates).unwrap();
         let result =
             JsonPatcher::apply_patches(input, &replace_all(&locations, "^18.2.0")).unwrap();
         assert_eq!(result, expected);
@@ -782,50 +557,6 @@ mod tests {
         assert!(locations.is_empty());
     }
 
-    #[test]
-    fn test_find_char_skipping_strings_with_escaped_quotes() {
-        // Find `:` while skipping a string that contains escaped quotes
-        let text = r#""key with \" escaped": value"#;
-        let result = find_char_skipping_strings(text, ':', 0);
-        // The colon after the key string
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_find_json_key_position_skips_value_match() {
-        // "dependencies" appears as a value, not a key - should be skipped
-        let input = r#"{"name": "dependencies", "dependencies": {"react": "^17.0.0"}}"#;
-        let pos = find_json_key_position(input, "dependencies", 0);
-        assert!(pos.is_some());
-        // Should find the key, not the value
-        let found_pos = pos.unwrap();
-        assert!(found_pos > 10); // Should be after the value occurrence
-    }
-
-    #[test]
-    fn test_find_json_key_position_not_found() {
-        let input = r#"{"name": "test"}"#;
-        let pos = find_json_key_position(input, "nonexistent", 0);
-        assert!(pos.is_none());
-    }
-
-    #[rstest]
-    // text, target char, `from` index, expected return.
-    #[case::non_target_first("abc:", ':', 0, None)]
-    #[case::immediate_hit(":rest", ':', 0, Some(0))]
-    #[case::empty_slice_from_end("abc", ':', 3, None)]
-    // Whitespace is skipped, then a non-whitespace non-target char triggers
-    // the early `return None` at the `!c.is_whitespace()` branch.
-    #[case::whitespace_then_non_target("  x:", ':', 0, None)]
-    fn find_char_skipping_whitespace_cases(
-        #[case] text: &str,
-        #[case] ch: char,
-        #[case] from: usize,
-        #[case] expected: Option<usize>,
-    ) {
-        assert_eq!(find_char_skipping_whitespace(text, ch, from), expected);
-    }
-
     #[rstest]
     // Single-section JSON: scan returns one location whose `section` matches.
     #[case::peer_dependencies(
@@ -855,39 +586,39 @@ mod tests {
         assert_eq!(locations[0].section, expected_section);
     }
 
+    #[rstest]
+    #[case::nested(
+        r#"{"config":{"dependencies":{"react":"1.0.0-beta"}},"dependencies":{"react":"1.0.0"}}"#
+    )]
+    #[case::value_shadow(r#"{"dependencies":{"alias":"react","react":"1.0.0"}}"#)]
+    #[case::escaped(r#"{"depend\u0065ncies":{"r\u0065act":"1.0.0"}}"#)]
+    #[case::braces(r#"{"msg":"} \"dependencies\": {","dependencies":{"react":"1.0.0"}}"#)]
+    fn only_direct_entries_are_updated(#[case] input: &str) {
+        let actual = JsonPatcher::apply(input, &[update("react", "1.0.0", "2.0.0")]).unwrap();
+        assert_eq!(actual, input.replace("\"1.0.0\"", "\"2.0.0\""));
+    }
+
     #[test]
-    fn test_find_char_skipping_strings_no_match() {
-        // Target char doesn't exist outside strings
-        let text = r#""contains : colon""#;
-        let result = find_char_skipping_strings(text, ':', 0);
-        assert!(result.is_none());
+    fn version_escapes_are_replaced_as_one_complete_token() {
+        let input = r#"{"dependencies":{"react":"1.\u0030.0","x":"1.0.0"}}"#;
+        let actual = JsonPatcher::apply(input, &[update("react", "1.0.0", "2.0.0")]).unwrap();
+        assert_eq!(actual, r#"{"dependencies":{"react":"2.0.0","x":"1.0.0"}}"#);
     }
 
     #[rstest]
-    // Each invalid case must produce `None` from `find_section_bounds`.
-    #[case::key_not_found("{}")]
-    #[case::no_brace_after_key(r#"{"dependencies": "#)]
-    #[case::no_matching_close_brace(r#"{"dependencies": {"#)]
-    fn find_section_bounds_invalid_cases(#[case] text: &str) {
-        assert!(find_section_bounds(text, "dependencies").is_none());
+    #[case::missing_section(r#"{"config":{"dependencies":{"react":"1.0.0"}}}"#)]
+    #[case::missing_name(r#"{"dependencies":{"nested":{"react":"1.0.0"}}}"#)]
+    #[case::wrong_version(r#"{"dependencies":{"react":"1.0.0-beta"}}"#)]
+    #[case::duplicate_key(r#"{"dependencies":{"react":"1.0.0","r\u0065act":"1.0.0"}}"#)]
+    #[case::duplicate_section(r#"{"dependencies":{},"dependencies":{"react":"1.0.0"}}"#)]
+    #[case::invalid_object(r#"{"dependencies":42}"#)]
+    fn missing_or_ambiguous_targets_fail(#[case] input: &str) {
+        assert!(JsonPatcher::apply(input, &[update("react", "1.0.0", "2.0.0")]).is_err());
     }
 
     #[test]
-    fn test_find_section_bounds_valid() {
-        let text = r#"{"dependencies": {"react": "^17.0.0"}}"#;
-        let bounds = find_section_bounds(text, "dependencies");
-        assert!(bounds.is_some());
-        let (start, end) = bounds.unwrap();
-        assert_eq!(&text[start..=end], r#"{"react": "^17.0.0"}"#);
-    }
-
-    #[test]
-    fn test_scan_version_locations_unicode_escaped_section_key() {
-        // serde_json decodes \u0065 → 'e', seeing "dependencies" as the key.
-        // But find_section_bounds searches for literal "dependencies" in the
-        // raw text and won't find "depend\u0065ncies" — exercises the continue.
-        let input = "{\"depend\\u0065ncies\": {\"react\": \"^17.0.0\"}}";
-        let locations = JsonPatcher::scan_version_locations(input).unwrap();
-        assert!(locations.is_empty());
+    fn validates_the_decoded_value_before_committing() {
+        let input = r#"{"dependencies":{"react":"1.0.0"}}"#;
+        assert!(JsonPatcher::apply(input, &[update("react", "1.0.0", r"2.\u0030.0")]).is_err());
     }
 }

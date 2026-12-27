@@ -1,4 +1,4 @@
-//! Line-based scanner for YAML `image:` keys.
+//! Event-based scanner for YAML `image:` keys.
 //!
 //! Compose services and GitHub Actions job containers spell a container image
 //! exactly the same way:
@@ -25,30 +25,138 @@
 //! reported per-dependency and nothing is written, so the manifest is never
 //! corrupted by a name the registry has never heard of.
 
-use dependency_check_updates_core::scalar_value_bounds;
+use saphyr_parser::{Event, Parser, ScalarStyle};
 
 use crate::image::{ImageLocation, locate};
 
-/// Scan YAML text and return every tracked `image:` value.
-///
-/// Infallible: lines that are not an `image:` mapping key, and images this
-/// tool deliberately leaves alone, are skipped without aborting the scan.
-pub(crate) fn scan(text: &str) -> Vec<ImageLocation> {
-    let mut locations = Vec::new();
-    let mut offset = 0usize;
-    for line in text.split_inclusive('\n') {
-        if let Some(location) = scan_line(line, offset) {
-            locations.push(location);
-        }
-        offset += line.len();
-    }
-    locations
+#[derive(Clone, Copy)]
+enum Scope {
+    Root,
+    Jobs,
+    Job,
+    Runs,
+    Steps,
+    Step,
+    Services,
+    Container,
+    Action,
+    Image,
+    Skip,
 }
 
-/// Scan a single line for an `image:` mapping key naming a tracked image.
-fn scan_line(line: &str, line_offset: usize) -> Option<ImageLocation> {
-    let (start, end) = scalar_value_bounds(line, "image:")?;
-    locate(line.get(start..end)?, line_offset + start)
+impl Scope {
+    fn child(self, key: &str) -> Self {
+        match (self, key) {
+            (Self::Root, "jobs") => Self::Jobs,
+            (Self::Root, "runs") => Self::Runs,
+            (Self::Jobs, _) => Self::Job,
+            (Self::Root | Self::Job | Self::Runs, "steps") => Self::Steps,
+            (Self::Root | Self::Job, "services") => Self::Services,
+            (Self::Services, _) | (Self::Job, "container") => Self::Container,
+            // Root mappings and sequences support standalone fragments, too.
+            (Self::Root | Self::Job | Self::Step, "uses") => Self::Action,
+            (Self::Root | Self::Container, "image") => Self::Image,
+            _ => Self::Skip,
+        }
+    }
+}
+
+enum Frame {
+    Mapping(Scope, Option<Scope>),
+    Sequence(Scope),
+}
+
+/// Literal action and image references found in a single YAML event stream.
+/// Offsets address original UTF-8 bytes. Aliases are never expanded.
+#[derive(Default)]
+pub struct YamlPins<'a> {
+    /// Literal action references and the byte offset of their first character.
+    pub actions: Vec<(&'a str, usize)>,
+    images: Vec<ImageLocation>,
+}
+
+impl<'a> YamlPins<'a> {
+    /// Scan only known YAML paths. A parser error invalidates the entire scan.
+    ///
+    /// # Errors
+    /// Returns the YAML error if the input is not well formed.
+    pub fn parse(text: &'a str) -> Result<Self, String> {
+        let mut pins = Self::default();
+        let mut stack = Vec::new();
+        // Markers count characters, whereas our patches address bytes.
+        // Advance the cursor only for relevant scalars, in document order.
+        let (mut chars, mut bytes) = (0usize, 0usize);
+        for event in Parser::new_from_str(text) {
+            let (event, span) = event.map_err(|err| err.to_string())?;
+            match event {
+                Event::MappingEnd | Event::SequenceEnd => {
+                    stack.pop();
+                    continue;
+                }
+                Event::MappingStart(..)
+                | Event::SequenceStart(..)
+                | Event::Scalar(..)
+                | Event::Alias(_) => {}
+                _ => continue,
+            }
+            let scope = match stack.last_mut() {
+                Some(Frame::Mapping(parent, pending)) => pending.take().unwrap_or_else(|| {
+                    *pending = Some(match &event {
+                        Event::Scalar(key, ..) => parent.child(key),
+                        _ => Scope::Skip,
+                    });
+                    Scope::Skip
+                }),
+                Some(Frame::Sequence(item)) => *item,
+                None => Scope::Root,
+            };
+            match event {
+                Event::MappingStart(..) => stack.push(Frame::Mapping(scope, None)),
+                Event::SequenceStart(..) => stack.push(Frame::Sequence(match scope {
+                    Scope::Steps => Scope::Step,
+                    Scope::Root => Scope::Root,
+                    _ => Scope::Skip,
+                })),
+                Event::Scalar(value, style, 0, None)
+                    if matches!(scope, Scope::Action | Scope::Image | Scope::Container)
+                        && !matches!(style, ScalarStyle::Folded | ScalarStyle::Literal) =>
+                {
+                    let index = span.start.index();
+                    let remaining = &text[bytes..];
+                    bytes += remaining
+                        .char_indices()
+                        .nth(index.saturating_sub(chars))
+                        .map_or(remaining.len(), |(advance, _)| advance);
+                    chars = index;
+                    let start = bytes + usize::from(style != ScalarStyle::Plain);
+                    // Do not guess a byte range for escaped or multiline values.
+                    let Some(raw) = text
+                        .get(start..start + value.len())
+                        .filter(|s| *s == value.as_ref())
+                    else {
+                        continue;
+                    };
+                    if matches!(scope, Scope::Action) {
+                        pins.actions.push((raw, start));
+                    } else if let Some(image) = locate(raw, start) {
+                        pins.images.push(image);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(pins)
+    }
+
+    /// Consume only the collected image references.
+    #[must_use]
+    pub fn into_image_dependencies(self) -> Vec<dependency_check_updates_core::DependencySpec> {
+        crate::to_dependencies(self.images)
+    }
+}
+
+pub(crate) fn scan(text: &str) -> Vec<ImageLocation> {
+    YamlPins::parse(text).unwrap_or_default().images
 }
 
 #[cfg(test)]
@@ -111,6 +219,26 @@ mod tests {
             locations.is_empty(),
             "expected no matches, got {locations:?}"
         );
+    }
+
+    #[test]
+    fn ignore_complex_keys_and_encoded_values_without_losing_subsequent_offsets() {
+        let yaml = "? [image, key]\n: redis:1\nservices:\n  a:\n    image: \"redis:\\x37\"\n  b:\n    image: redis:8\n";
+        let pins = YamlPins::parse(yaml).unwrap();
+        assert_eq!(pins.images.len(), 1);
+        assert_eq!(pins.images[0].tag, "8");
+    }
+
+    #[test]
+    fn only_image_fields_in_services_and_job_containers_are_scanned() {
+        let text = "name: 예제\nservices:\n  web:\n    environment:\n      image: postgres:3\n    command: |\n      image: postgres:4\n    'image': 'redis:7'\n  db: { image: postgres:16 }\n";
+        let tags: Vec<_> = scan(text)
+            .into_iter()
+            .map(|i| &text[i.tag_start..i.tag_end])
+            .collect();
+        assert_eq!(tags, ["7", "16"]);
+        let workflow = "jobs:\n  test:\n    container: node:20\n    services:\n      redis:\n        image: redis:7\n    steps:\n      - with:\n          image: redis:8\n";
+        assert_eq!(scan(workflow).len(), 2);
     }
 
     #[test]
