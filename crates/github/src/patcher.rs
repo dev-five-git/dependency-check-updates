@@ -5,7 +5,7 @@
 //! and any unrelated `uses:` directives (e.g. ones pinned to `@main` or a
 //! commit SHA) survive untouched.
 //!
-//! The actual descending-`replace_range` engine lives in
+//! The shared byte-range patcher lives in
 //! [`dependency_check_updates_core::patch`]; this module only handles the
 //! workflow-specific scan-and-match step that turns a list of
 //! [`PlannedUpdate`]s into byte-range [`Patch`]es.

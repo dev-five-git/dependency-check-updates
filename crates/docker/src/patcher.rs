@@ -5,7 +5,7 @@
 //! reference (`:latest`, digest pins, `${VAR}` interpolations) survive
 //! byte-for-byte.
 //!
-//! The descending-`replace_range` engine itself lives in
+//! The shared byte-range patcher lives in
 //! [`dependency_check_updates_core::patch`]; this module only turns a list of
 //! [`PlannedUpdate`]s into the byte ranges it consumes.
 

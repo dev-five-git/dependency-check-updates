@@ -6,7 +6,7 @@ use std::fmt;
 
 use dependency_check_updates_core::patch::{Patch, apply_byte_patches};
 use dependency_check_updates_core::{DependencySection, PlannedUpdate};
-use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
 use crate::parser::DEPENDENCY_SECTIONS;
@@ -71,6 +71,50 @@ struct VersionLocation {
     name: String,
     value_start: usize,
     value_end: usize,
+}
+
+// Keep both levels on the same deserializer so nested values share the
+// document's recursion limit. Record matches in plan order, but finish parsing
+// before reporting a mismatched version so JSON errors still take precedence.
+type ExpectedVersions<'a> = HashMap<&'a str, (&'a str, &'a mut bool)>;
+
+enum Verify<'a> {
+    Manifest(HashMap<&'a str, ExpectedVersions<'a>>),
+    Versions(ExpectedVersions<'a>),
+}
+
+impl<'de> DeserializeSeed<'de> for Verify<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Verify<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        while let Some(JsonString(key)) = map.next_key()? {
+            if let Self::Manifest(sections) = &mut self
+                && let Some(versions) = sections.remove(key.as_ref())
+            {
+                map.next_value_seed(Self::Versions(versions))?;
+            } else if let Self::Versions(versions) = &mut self
+                && let Some((expected, matched)) = versions.remove(key.as_ref())
+            {
+                *matched = map.next_value::<JsonString>()?.0 == expected;
+            } else {
+                // IgnoredAny would accept unpaired surrogates and oversized numbers.
+                map.next_value::<serde_json::Value>()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct JsonPatcher;
@@ -147,13 +191,30 @@ impl JsonPatcher {
             })
             .collect();
         let result = apply_byte_patches(text, &patches)?;
-        let parsed: serde_json::Value = serde_json::from_str(&result)?;
-        for (loc, update) in locations.iter().zip(updates) {
-            if parsed[loc.section.label()][&loc.name].as_str() != Some(&update.to) {
-                return Err(PatchError::Target(loc.name.clone()));
-            }
-        }
+        Self::verify(&result, &locations, updates)?;
         Ok(result)
+    }
+
+    fn verify(
+        text: &str,
+        locations: &[VersionLocation],
+        updates: &[PlannedUpdate],
+    ) -> Result<(), PatchError> {
+        let mut matched = vec![false; updates.len()];
+        let mut sections = HashMap::new();
+        for ((loc, update), flag) in locations.iter().zip(updates).zip(&mut matched) {
+            sections
+                .entry(loc.section.label())
+                .or_insert_with(HashMap::new)
+                .insert(loc.name.as_str(), (update.to.as_str(), flag));
+        }
+        let mut reader = serde_json::Deserializer::from_str(text);
+        Verify::Manifest(sections).deserialize(&mut reader)?;
+        reader.end()?;
+        if let Some(i) = matched.iter().position(|ok| !ok) {
+            return Err(PatchError::Target(locations[i].name.clone()));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -619,6 +680,81 @@ mod tests {
     #[test]
     fn validates_the_decoded_value_before_committing() {
         let input = r#"{"dependencies":{"react":"1.0.0"}}"#;
-        assert!(JsonPatcher::apply(input, &[update("react", "1.0.0", r"2.\u0030.0")]).is_err());
+        let result = JsonPatcher::apply(input, &[update("react", "1.0.0", r"2.\u0030.0")]);
+        assert!(matches!(result, Err(PatchError::Target(name)) if name == "react"));
+    }
+
+    #[test]
+    fn verifies_same_package_in_multiple_sections_in_plan_order() {
+        let input = r#"{"name":"app","dependencies":{"x":"1","other":"1"},"devDependencies":{"\u0078":"2"},"peerDependencies":{"x":"3"}}"#;
+        let updates = [
+            PlannedUpdate {
+                section: DependencySection::DevDependencies,
+                ..update("x", "2", "22")
+            },
+            update("x", "1", "11"),
+        ];
+        assert_eq!(
+            JsonPatcher::apply(input, &updates).unwrap(),
+            r#"{"name":"app","dependencies":{"x":"11","other":"1"},"devDependencies":{"\u0078":"22"},"peerDependencies":{"x":"3"}}"#
+        );
+    }
+
+    #[test]
+    fn verification_requires_the_expected_section_and_key() {
+        let updates = [update("react", "1", "2")];
+        let locations =
+            JsonPatcher::scan_for_updates(r#"{"dependencies":{"react":"1"}}"#, &updates).unwrap();
+        let verify = |text: &str| JsonPatcher::verify(text, &locations, &updates);
+        assert!(matches!(
+            verify(r#"{"dependencies":[]}"#),
+            Err(PatchError::Json(_))
+        ));
+        for missing in ["{}", r#"{"dependencies":{"other":"2"}}"#] {
+            assert!(matches!(verify(missing), Err(PatchError::Target(name)) if name == "react"));
+        }
+    }
+
+    #[test]
+    fn target_errors_follow_plan_order_after_validating_all_json() {
+        let updates = [
+            update("second", "1", r"2.\u0030"),
+            update("first", "1", r"3.\u0030"),
+        ];
+        let input = r#"{"dependencies":{"first":"1","second":"1"}}"#;
+        let result = JsonPatcher::apply(input, &updates);
+        assert!(matches!(result, Err(PatchError::Target(name)) if name == "second"));
+        let invalid = r#"{"dependencies":{"first":"1","second":"1"},"extra":1e9999}"#;
+        assert!(matches!(
+            JsonPatcher::apply(invalid, &updates),
+            Err(PatchError::Json(_))
+        ));
+    }
+
+    #[rstest]
+    #[case(r#"{"bad":1e9999,"dependencies":{"react":"1"}}"#)]
+    #[case(r#"{"dependencies":{"react":"1","bad":1e9999}}"#)]
+    #[case(r#"{"dependencies":{"react":"1"},"bad":"\uD800"}"#)]
+    #[case(r#"{"dependencies":{"react":"1"},"devDependencies":{"other":"\uD800"}}"#)]
+    #[case(r#"{"dependencies":{"react":"1"}} []"#)]
+    fn invalid_unrelated_values_are_still_json_errors(#[case] input: &str) {
+        let result = JsonPatcher::apply(input, &[update("react", "1", "2")]);
+        assert!(matches!(result, Err(PatchError::Json(_))));
+    }
+
+    #[test]
+    fn dependency_values_share_the_document_recursion_budget() {
+        for depth in 124..=128 {
+            let input = format!(
+                r#"{{"dependencies":{{"extra":{}0{},"react":"1"}}}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            );
+            let result = JsonPatcher::apply(&input, &[update("react", "1", "2")]);
+            match serde_json::from_str::<serde_json::Value>(&input) {
+                Ok(_) => assert_eq!(result.unwrap(), input.replace("\"1\"", "\"2\"")),
+                Err(_) => assert!(matches!(result, Err(PatchError::Json(_)))),
+            }
+        }
     }
 }
