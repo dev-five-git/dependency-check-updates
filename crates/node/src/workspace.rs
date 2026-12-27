@@ -17,17 +17,26 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn collect_versions(
+    fn collect_versions<'a>(
         &mut self,
         candidates: &[PathBuf],
         selected: &HashMap<&Path, &str>,
+        identity: &impl Fn(&Path) -> Option<(&'a str, &'a str)>,
     ) -> Result<(), DcuError> {
         for path in candidates {
             if self.contains(path) {
-                let json = parse(path, &read(path, selected)?)?;
-                if let (Some(name), Some(ver)) = (json["name"].as_str(), json["version"].as_str())
-                    && let Ok(version) = Version::parse(ver)
-                {
+                let json;
+                let (name, ver) = if let Some(cached) = identity(path) {
+                    cached
+                } else {
+                    json = parse(path, &read(path, selected)?)?;
+                    let (Some(name), Some(ver)) = (json["name"].as_str(), json["version"].as_str())
+                    else {
+                        continue;
+                    };
+                    (name, ver)
+                };
+                if let Ok(version) = Version::parse(ver) {
                     self.versions
                         .entry(name.to_owned())
                         .or_default()
@@ -96,6 +105,20 @@ impl NpmWorkspaces {
         root: &Path,
         manifests: impl IntoIterator<Item = (&'a Path, &'a str)>,
         complete: bool,
+    ) -> Result<Self, DcuError> {
+        Self::discover_with_identities(root, manifests, complete, |_| None)
+    }
+
+    /// Reuse names and versions from the same validated manifest snapshots.
+    /// For uncached members, read and validate the complete manifest as usual.
+    ///
+    /// # Errors
+    /// Returns errors reading member manifests or parsing workspace patterns.
+    pub fn discover_with_identities<'a>(
+        root: &Path,
+        manifests: impl IntoIterator<Item = (&'a Path, &'a str)>,
+        complete: bool,
+        identity: impl Fn(&Path) -> Option<(&'a str, &'a str)>,
     ) -> Result<Self, DcuError> {
         let selected: HashMap<_, _> = manifests.into_iter().collect();
         if selected.is_empty() {
@@ -192,7 +215,7 @@ impl NpmWorkspaces {
             );
         }
         for workspace in &mut workspaces {
-            workspace.collect_versions(&candidates, &selected)?;
+            workspace.collect_versions(&candidates, &selected, &identity)?;
         }
         Ok(Self(workspaces))
     }
@@ -231,6 +254,29 @@ mod tests {
             read(Path::new(""), &HashMap::new()),
             Err(DcuError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn cached_and_uncached_members_follow_the_same_version_checks() {
+        let root = Path::new("root/package.json");
+        let member = Path::new("root/packages/pkg/package.json");
+        let missing = Path::new("root/packages/noversion/package.json");
+        let invalid = Path::new("root/packages/invalid/package.json");
+        let workspaces = NpmWorkspaces::discover_with_identities(
+            Path::new("root"),
+            [
+                (root, r#"{"workspaces":["packages/*"]}"#),
+                (member, r#"{"name":"cached","version":"1.2.3"}"#),
+                (missing, r#"{"name":"missing"}"#),
+                (invalid, r#"{"name":"invalid","version":"oops"}"#),
+            ],
+            true,
+            |path| (path == member).then_some(("cached", "1.2.3")),
+        )
+        .unwrap();
+        let versions = &workspaces.0[0].versions;
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions["cached"], [Version::parse("1.2.3").unwrap()]);
     }
 
     #[test]

@@ -40,18 +40,33 @@ impl PackageJsonManifest {
 /// Collect npm dependencies from an already decoded `package.json`.
 /// Consume its maps to reuse package names and requirements in source order.
 #[must_use]
-pub fn dependencies_from_json(mut root: Value) -> Vec<DependencySpec> {
-    let capacity = DEPENDENCY_SECTIONS
-        .iter()
-        .filter_map(|(_, key)| root.get(key).and_then(Value::as_object))
-        .map(serde_json::Map::len)
-        .sum();
-    let mut deps = Vec::with_capacity(capacity);
+pub fn dependencies_from_json(root: Value) -> Vec<DependencySpec> {
+    dependencies_from_json_filtered(root, None)
+}
+
+/// Skip unselected package names before checking ranges. Allocate only for
+/// matches when the caller supplied a filter, preserving section and key order.
+#[must_use]
+pub fn dependencies_from_json_filtered(
+    mut root: Value,
+    filter: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<DependencySpec> {
+    let mut deps = Vec::new();
+    if filter.is_none() {
+        deps.reserve_exact(
+            DEPENDENCY_SECTIONS
+                .iter()
+                .filter_map(|(_, key)| root.get(key).and_then(Value::as_object))
+                .map(serde_json::Map::len)
+                .sum(),
+        );
+    }
 
     for &(section, key) in DEPENDENCY_SECTIONS {
         if let Some(Value::Object(map)) = root.get_mut(key).map(Value::take) {
             for (name, value) in map {
                 if let Value::String(current_req) = value
+                    && filter.is_none_or(|keep| keep(&name))
                     && is_version_spec(&current_req)
                 {
                     deps.push(DependencySpec {
@@ -98,6 +113,33 @@ pub enum PackageJsonError {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn filtered_names_reuse_the_same_section_order_and_registry_rules() {
+        let json: Value = serde_json::from_str(
+            r#"{
+            "devDependencies":{"lib":"^2.0.0","lib-path":"file:./pkg.tgz"},
+            "dependencies":{"other":"3.0.0","lib":"0","\u006cib":">=1 <2","lib-x":"workspace:*"},
+            "peerDependencies":{"lib":false,"lib-end":"~1.2.0"}
+        }"#,
+        )
+        .unwrap();
+        let rejected = dependencies_from_json_filtered(json.clone(), Some(&|_| false));
+        assert_eq!(rejected.capacity(), 0);
+        let deps = dependencies_from_json_filtered(json, Some(&|name| name.starts_with("lib")));
+        let actual: Vec<_> = deps
+            .iter()
+            .map(|dep| (dep.name.as_str(), dep.current_req.as_str(), dep.section))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("lib", ">=1 <2", DependencySection::Dependencies),
+                ("lib", "^2.0.0", DependencySection::DevDependencies),
+                ("lib-end", "~1.2.0", DependencySection::PeerDependencies),
+            ]
+        );
+    }
 
     #[rstest]
     // JSON in which a single dependency section is populated. Verifies every

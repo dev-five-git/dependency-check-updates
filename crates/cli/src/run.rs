@@ -418,15 +418,29 @@ where
 
     // 1. Discover manifests
     let mut manifests = Scanner::discover(root, cli.manifest.as_deref(), cli.deep)?;
-    let mut documents =
-        project::load_with_discovery(&manifests, root, cli.deep && cli.manifest.is_none())?;
-    let npm_workspaces = NpmWorkspaces::discover(
+    // Filtering by name cannot change whether an npm dependency is local.
+    // Debug and trace logs still need every external declaration, including
+    // those the user filtered out.
+    let early_npm = (!cli.filter.is_empty() || !cli.reject.is_empty())
+        && !tracing::enabled!(tracing::Level::DEBUG);
+    let selected = |name: &str| crate::pipeline::matches_filter(name, &cli.filter, &cli.reject);
+    let mut documents = project::load_with_discovery(
+        &manifests,
+        root,
+        cli.deep && cli.manifest.is_none(),
+        early_npm.then_some(&selected),
+    )?;
+    let npm_workspaces = NpmWorkspaces::discover_with_identities(
         root,
         documents
             .values()
             .filter(|d| d.path.ends_with("package.json"))
             .map(|d| (d.path.as_path(), d.text.as_str())),
         cli.deep && cli.manifest.is_none(),
+        |path| {
+            let (name, version) = documents.get(path)?.npm_identity.as_ref()?;
+            Some((name, version))
+        },
     )?;
     // Discovery already sorts paths. Only context expansion can add new files.
     let mut additional = Vec::new();
@@ -494,27 +508,35 @@ where
             }
         };
 
-        let dependencies = if let Some(mut deps) = npm_deps {
-            npm_workspaces.retain_external(&manifest_ref.path, &mut deps);
-            deps.extend(document.expect("npm document").dependencies());
+        let filter_logged = |dependencies: Vec<DependencySpec>| {
+            let total_deps = dependencies.len();
+            debug!(total_deps, "parsed dependencies");
+            for dep in &dependencies {
+                trace!(name = %dep.name, version = %dep.current_req, section = %dep.section, "found dependency");
+            }
+            let deps = filter_deps(dependencies, &cli.filter, &cli.reject);
+            if deps.len() != total_deps {
+                debug!(
+                    before = total_deps,
+                    after = deps.len(),
+                    "filtered dependencies"
+                );
+            }
             deps
-        } else {
-            handler.parse(&text, &manifest_ref.path)?.dependencies
         };
-        let total_deps = dependencies.len();
-        debug!(total_deps, "parsed dependencies");
-        for dep in &dependencies {
-            trace!(name = %dep.name, version = %dep.current_req, section = %dep.section, "found dependency");
-        }
-
-        let deps = filter_deps(dependencies, &cli.filter, &cli.reject);
-        if deps.len() != total_deps {
-            debug!(
-                before = total_deps,
-                after = deps.len(),
-                "filtered dependencies"
-            );
-        }
+        let deps = if let Some(mut deps) = npm_deps {
+            npm_workspaces.retain_external(&manifest_ref.path, &mut deps);
+            let tools = document.expect("npm document").dependencies();
+            if early_npm {
+                deps.extend(tools.into_iter().filter(|dep| selected(&dep.name)));
+                deps
+            } else {
+                deps.extend(tools);
+                filter_logged(deps)
+            }
+        } else {
+            filter_logged(handler.parse(&text, &manifest_ref.path)?.dependencies)
+        };
 
         let sources = document.map_or_else(Vec::new, |doc| project_sources(doc, &deps));
         manifest_jobs.push(ManifestJob {
@@ -1656,6 +1678,47 @@ mod tests {
         ] {
             assert!(diagnostic_message(&error).contains("specific detail"));
         }
+    }
+
+    #[tokio::test]
+    async fn filtered_npm_keeps_tool_pins_separate_from_local_links_and_exclusions() {
+        use crate::tool_registry::Endpoints;
+        use clap::Parser;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        dependency_check_updates_core::http::install_default_tls_provider();
+        let server = MockServer::start().await;
+        let registry = ToolRegistry::with_endpoints(Endpoints {
+            npm: server.uri(),
+            ..Endpoints::default()
+        });
+        Mock::given(path("/lib"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"dist-tags": {"latest":"2.0.0"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("child")).unwrap();
+        std::fs::write(
+            root.join("child/package.json"),
+            r#"{"name":"wrong","\u006eame":"pnpm","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let manifest = root.join("package.json");
+        let original = r#"{"workspaces":["child"],"dependencies":{"pnpm":"^1","lib":"1.0.0","lib-private":"1.0.0","other":"1.0.0"},"packageManager":"pnpm@1.0.0+bad"}"#;
+        std::fs::write(&manifest, original).unwrap();
+        let cli = Cli::parse_from(["dcu", "-d", "-u", "lib", "pnpm", "--reject", "private"]);
+        let report = execute_at(&cli, root, &registry, false).await.unwrap();
+        assert_eq!(report.summary().checked, 2);
+        assert_eq!(report.summary().updates, 1);
+        assert_eq!(
+            std::fs::read_to_string(manifest).unwrap(),
+            original.replace(r#""lib":"1.0.0""#, r#""lib":"2.0.0""#)
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
