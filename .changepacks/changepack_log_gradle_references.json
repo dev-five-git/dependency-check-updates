@@ -1,0 +1,9 @@
+{
+  "changes": {
+    "crates/cli/Cargo.toml": "Patch",
+    "bridge/node/package.json": "Patch",
+    "bridge/python/pyproject.toml": "Patch"
+  },
+  "note": "Speed up Gradle version reference checks and Maven version lookups by reusing compiled patterns.",
+  "date": "2026-12-28T23:35:20.747Z"
+}
