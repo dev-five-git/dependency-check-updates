@@ -62,7 +62,7 @@ pub(crate) struct Document {
     catalog_uses: Vec<(String, Section, bool)>,
 }
 
-// Each literal has its own cache. Dynamic property names are compiled separately.
+// Each literal has its own cache.
 macro_rules! rx {
     ($pattern:literal) => {{
         static PATTERN: std::sync::LazyLock<Regex> =
@@ -899,6 +899,36 @@ fn read_document(
     Ok(doc)
 }
 
+/// Count up to two assignments, enough to distinguish a unique source from
+/// a shadowed one. Every reference starts with an identifier (including the
+/// synthetic "catalog:" prefix), so match the key literally at word starts
+/// and compile the assignment syntax only once across keys and documents.
+fn assignment_count(text: &str, key: &str) -> usize {
+    let clean = uncomment(text, true);
+    // Catalog keys are usually synthetic, and ancestors often omit a pin.
+    if !clean.contains(key) {
+        return 0;
+    }
+    let outside = outside_strings(&clean);
+    let suffix = rx!(r"^\s*(?::\s*\w+)?\s*(?:=|by\b)");
+    let mut end = 0;
+    rx!(r"\b[A-Za-z_]")
+        .find_iter(&clean)
+        .filter_map(|word| {
+            let start = word.start();
+            // A type annotation can contain the same identifier. As with
+            // find_iter over the full assignment, consume it only once.
+            if start < end {
+                return None;
+            }
+            let rest = clean[start..].strip_prefix(key)?;
+            end = start + key.len() + suffix.find(rest)?.end();
+            outside[start].then_some(())
+        })
+        .take(2)
+        .count()
+}
+
 fn reference_source(
     documents: &HashMap<PathBuf, Document>,
     path: &Path,
@@ -906,25 +936,13 @@ fn reference_source(
     key: &str,
 ) -> Option<(PathBuf, Definition)> {
     let doc = documents.get(path)?;
-    let assignment = Regex::new(&format!(
-        r"\b{}\s*(?::\s*\w+)?\s*(?:=|by\b)",
-        regex::escape(key)
-    ))
-    .expect("escaped property name");
     let bindings: Vec<_> = doc
         .property_bindings
         .iter()
         .filter(|(local, _)| local == key)
         .collect();
     if !bindings.is_empty() {
-        let clean = uncomment(&doc.text, true);
-        let outside = outside_strings(&clean);
-        let assignments = assignment
-            .find_iter(&clean)
-            .filter(|m| outside[m.start()])
-            .take(2)
-            .count();
-        if bindings.len() != 1 || assignments != 1 {
+        if bindings.len() != 1 || assignment_count(&doc.text, key) != 1 {
             return None;
         }
         // A Gradle property binding reads properties, never an unrelated script
@@ -964,13 +982,7 @@ fn reference_source(
             continue;
         };
         let defs: Vec<_> = doc.definitions.iter().filter(|d| d.key == key).collect();
-        let clean = uncomment(&doc.text, true);
-        let outside = outside_strings(&clean);
-        let assignments = assignment
-            .find_iter(&clean)
-            .filter(|m| outside[m.start()])
-            .take(2)
-            .count();
+        let assignments = assignment_count(&doc.text, key);
         if defs.len() == 1 && assignments <= 1 {
             return Some((candidate, defs[0].clone()));
         }
@@ -1369,6 +1381,26 @@ pub(crate) fn guard_shared_versions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gradle_assignment_counts_respect_boundaries_and_ignore_quoted_text() {
+        for (key, text, expected) in [
+            (
+                "pin",
+                "other_pin = 1; πpin = 2; pinExtra = 3; pin bypass",
+                0,
+            ),
+            ("pin", "val pin: pin = value", 1),
+            ("pin", "val pin /* type */ : String by extra(\"1.0\")", 1),
+            ("pin", "val pin = 1; pin = dynamic(); pin = 2", 2),
+            ("pin", "/* pin = */ \"pin =\"; // pin by x\npin by value", 1),
+            ("sdk.value", "sdkXvalue = 1; sdk.value = 2", 1),
+            ("catalog:a+b", "catalog:aaab = 1; catalog:a+b = 2", 1),
+            ("_κ", "val _κ : Τύπος = 3", 1),
+        ] {
+            assert_eq!(assignment_count(text, key), expected, "{text}");
+        }
+    }
+
     #[test]
     fn quoted_repository_and_definition_text_is_not_executable_gradle() {
         let text = "val documentation = \"\"\"\nmaven { url = uri(\"https://fake.example\") }\nval fakeVersion = \"1.0\"\n\"\"\"\n";

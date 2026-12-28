@@ -689,9 +689,11 @@ fn validate_xml(text: &str, name: &str) -> Result<(), DcuError> {
 }
 
 fn xml_versions(text: &str, name: &str) -> Result<Vec<String>, DcuError> {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"<version>\s*([^<\s]+)\s*</version>").expect("Maven version pattern")
+    });
     validate_xml(text, name)?;
-    Ok(regex::Regex::new(r"<version>\s*([^<\s]+)\s*</version>")
-        .unwrap()
+    Ok(VERSION
         .captures_iter(text)
         .map(|c| c[1].to_owned())
         .collect())
