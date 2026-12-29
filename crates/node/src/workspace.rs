@@ -230,11 +230,26 @@ impl NpmWorkspaces {
             .rev()
             .find(|ws| manifest.parent() == Some(ws.root.as_path()) || ws.contains(manifest));
         if let Some(ws) = workspace {
-            deps.retain(|dep| {
-                !ws.versions.get(&dep.name).is_some_and(|versions| {
-                    Range::parse(&dep.current_req)
-                        .is_ok_and(|range| versions.iter().any(|v| range.satisfies(v)))
-                })
+            // Siblings often share a requirement. Reuse one parsed range from
+            // a removed link, checking each package's own versions as usual.
+            let mut previous: Option<(String, Range)> = None;
+            deps.retain_mut(|dep| {
+                let Some(versions) = ws.versions.get(&dep.name) else {
+                    return true;
+                };
+                let matches = |range: &Range| versions.iter().any(|v| range.satisfies(v));
+                if let Some((req, range)) = &previous
+                    && req == &dep.current_req
+                {
+                    return !matches(range);
+                }
+                if let Ok(range) = Range::parse(&dep.current_req)
+                    && matches(&range)
+                {
+                    previous = Some((std::mem::take(&mut dep.current_req), range));
+                    return false;
+                }
+                true
             });
         }
     }
@@ -297,6 +312,41 @@ mod tests {
             |path| (path == cached).then_some(("known", "1.0.0")),
         );
         assert!(matches!(result, Err(DcuError::ManifestParse { path, .. }) if path == broken));
+    }
+
+    #[test]
+    fn repeated_ranges_still_check_each_members_version() {
+        let root = Path::new("root/package.json");
+        let workspaces = NpmWorkspaces::discover(
+            Path::new("root"),
+            [
+                (root, r#"{"workspaces":["*"]}"#),
+                (
+                    Path::new("root/a/package.json"),
+                    r#"{"name":"a","version":"1.0.0"}"#,
+                ),
+                (
+                    Path::new("root/b/package.json"),
+                    r#"{"name":"b","version":"2.0.0"}"#,
+                ),
+                (
+                    Path::new("root/c/package.json"),
+                    r#"{"name":"c","version":"1.5.0"}"#,
+                ),
+            ],
+            true,
+        )
+        .unwrap();
+        let mut deps = crate::dependencies_from_json(serde_json::json!({
+            "dependencies":{"a":"^1","outside":"^1","b":"^1","c":"^1"},
+            "devDependencies":{"b":"^2","c":"^2"}
+        }));
+        workspaces.retain_external(root, &mut deps);
+        let actual: Vec<_> = deps
+            .iter()
+            .map(|d| (d.name.as_str(), d.current_req.as_str()))
+            .collect();
+        assert_eq!(actual, [("outside", "^1"), ("b", "^1"), ("c", "^2")]);
     }
 
     #[test]
