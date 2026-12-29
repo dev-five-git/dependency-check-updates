@@ -47,20 +47,19 @@ impl<'de> Visitor<'de> for Selection<'_> {
             if key.starts_with("$serde_json::") {
                 return Err(serde::de::Error::custom("reserved JSON key"));
             }
-            let value = match self {
-                Self::Manifest(keep)
-                    if DEPENDENCY_SECTIONS.iter().any(|&(_, name)| key == name) =>
-                {
-                    map.next_value_seed(Self::Dependencies(keep))?
-                }
-                Self::Manifest(_) => map.next_value()?,
-                Self::Dependencies(keep) => {
-                    let JsonString(value) = map.next_value()?;
-                    if !keep(&key) {
-                        continue;
-                    }
-                    Value::String(value.into_owned())
-                }
+            if let Self::Dependencies(keep) = self
+                && !keep(&key)
+            {
+                // Validate excluded strings too, including Unicode escapes.
+                map.next_value::<JsonString>()?;
+                continue;
+            }
+            let value = if let Self::Manifest(keep) = self
+                && DEPENDENCY_SECTIONS.iter().any(|&(_, name)| key == name)
+            {
+                map.next_value_seed(Self::Dependencies(keep))?
+            } else {
+                map.next_value()?
             };
             selected.insert(key.into_owned(), value);
         }
@@ -224,6 +223,20 @@ mod tests {
                 ("lib-t", "3"),
                 ("lib-a", "~1")
             ]
+        );
+    }
+
+    #[test]
+    fn selection_decodes_retained_objects_without_restarting_the_manifest() {
+        let text = r#"{"dependencies":{"skip":"1","lib":{"version":"2"}}}"#;
+        let mut reader = serde_json::Deserializer::from_str(text);
+        let selected = Selection::Manifest(&|key| key == "lib")
+            .deserialize(&mut reader)
+            .unwrap();
+        reader.end().unwrap();
+        assert_eq!(
+            selected,
+            serde_json::json!({"dependencies":{"lib":{"version":"2"}}})
         );
     }
 
