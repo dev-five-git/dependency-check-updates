@@ -10,7 +10,7 @@
     },
     "bridge/node": {
       "name": "@dependency-check-updates/cli",
-      "version": "0.4.6",
+      "version": "0.4.7",
       "bin": {
         "dcu": "./main.js",
         "dependency-check-updates": "./main.js",
