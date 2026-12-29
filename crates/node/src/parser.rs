@@ -1,7 +1,11 @@
 //! Package.json parsing and dependency collection.
 
 use dependency_check_updates_core::{DependencySection, DependencySpec};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct JsonString<'a>(#[serde(borrow)] pub(crate) std::borrow::Cow<'a, str>);
 
 /// Sections to collect dependencies from in a package.json.
 pub const DEPENDENCY_SECTIONS: &[(DependencySection, &str)] = &[
@@ -13,6 +17,81 @@ pub const DEPENDENCY_SECTIONS: &[(DependencySection, &str)] = &[
         "optionalDependencies",
     ),
 ];
+
+// Borrow string keys and requirements until a name passes the filter. Use
+// the same JSON reader at both levels so the nesting limit still applies.
+enum Selection<'a> {
+    Manifest(&'a dyn Fn(&str) -> bool),
+    Dependencies(&'a dyn Fn(&str) -> bool),
+}
+
+impl<'de> DeserializeSeed<'de> for Selection<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        de.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Selection<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut selected = serde_json::Map::new();
+        while let Some(JsonString(key)) = map.next_key()? {
+            // Leave serde_json's special object keys to its Value deserializer.
+            if key.starts_with("$serde_json::") {
+                return Err(serde::de::Error::custom("reserved JSON key"));
+            }
+            if let Self::Dependencies(keep) = self
+                && !keep(&key)
+            {
+                // Validate excluded strings too, including Unicode escapes.
+                map.next_value::<JsonString>()?;
+                continue;
+            }
+            let value = if let Self::Manifest(keep) = self
+                && DEPENDENCY_SECTIONS.iter().any(|&(_, name)| key == name)
+            {
+                map.next_value_seed(Self::Dependencies(keep))?
+            } else {
+                map.next_value()?
+            };
+            selected.insert(key.into_owned(), value);
+        }
+        Ok(Value::Object(selected))
+    }
+}
+
+/// Decode package metadata and only the selected dependency names. The
+/// predicate must give the same result for repeated occurrences of a name.
+///
+/// # Errors
+/// Returns the standard JSON error for an invalid manifest.
+pub fn parse_filtered_package_json(
+    text: &str,
+    keep: &dyn Fn(&str) -> bool,
+) -> serde_json::Result<Value> {
+    let mut reader = serde_json::Deserializer::from_str(text);
+    if let Ok(value) = Selection::Manifest(keep).deserialize(&mut reader)
+        && reader.end().is_ok()
+    {
+        return Ok(value);
+    }
+    // Keep non-string and unusual shapes, duplicate keys and error positions
+    // consistent with the unfiltered parser.
+    let mut json: Value = serde_json::from_str(text)?;
+    for &(_, section) in DEPENDENCY_SECTIONS {
+        if let Some(map) = json.get_mut(section).and_then(Value::as_object_mut) {
+            map.retain(|name, _| keep(name));
+        }
+    }
+    Ok(json)
+}
 
 /// A parsed package.json file.
 #[derive(Debug)]
@@ -113,6 +192,87 @@ pub enum PackageJsonError {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn filtering_during_decode_preserves_metadata_order_and_last_values() {
+        let text = r#"{
+            "name":"pkg","version":"1.2.3","packageManager":"pnpm@9.0.0",
+            "dependencies":{"obsolete":"0"},
+            "\u0064ependencies":{"skip":"1","lib-z":"^0","lib-a":"1","\u006cib-z":"\u005e2"},
+            "optionalDependencies":{"lib-t":"file:local","skip":"4"},
+            "devDependencies":{"lib-t":"3","skip":"4"},
+            "peerDependencies":{"lib-a":"~1","skip":"4"}
+        }"#;
+        let value = parse_filtered_package_json(text, &|key| key.starts_with("lib-")).unwrap();
+        assert_eq!(value["name"], "pkg");
+        assert_eq!(value["version"], "1.2.3");
+        assert_eq!(value["packageManager"], "pnpm@9.0.0");
+        for (_, key) in DEPENDENCY_SECTIONS {
+            assert!(value[key].get("skip").is_none());
+        }
+        let deps = dependencies_from_json(value);
+        let pairs: Vec<_> = deps
+            .iter()
+            .map(|d| (d.name.as_str(), d.current_req.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("lib-z", "^2"),
+                ("lib-a", "1"),
+                ("lib-t", "3"),
+                ("lib-a", "~1")
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_decodes_retained_objects_without_restarting_the_manifest() {
+        let text = r#"{"dependencies":{"skip":"1","lib":{"version":"2"}}}"#;
+        let mut reader = serde_json::Deserializer::from_str(text);
+        let selected = Selection::Manifest(&|key| key == "lib")
+            .deserialize(&mut reader)
+            .unwrap();
+        reader.end().unwrap();
+        assert_eq!(
+            selected,
+            serde_json::json!({"dependencies":{"lib":{"version":"2"}}})
+        );
+    }
+
+    #[test]
+    fn filtered_decode_matches_json_validation_and_non_string_semantics() {
+        for text in [
+            r#"{"dependencies":{"x":"1","skip":false,"y":"2","x":null}}"#,
+            r#"{"dependencies":{"x":"1"},"dependencies":[]}"#,
+            r#"{"dependencies":{"x":"1","skip":{}},"dependencies":{"x":"2","skip":"3"}}"#,
+            r#"{"dependencies":{"$serde_json::private::RawValue":"{\"x\":\"2\"}"}}"#,
+            r#"{"dependencies":{"skip":"\ud800"}}"#,
+            r#"{"dependencies":{"skip":1e999}}"#,
+            r#"{"dependencies":{"skip":"1"}}" trailing"#,
+            r#"{"dependencies":{"skip":"1"}"#,
+            "[]",
+            "null",
+        ] {
+            let keep = |s: &str| s != "skip";
+            let result = parse_filtered_package_json(text, &keep);
+            match serde_json::from_str::<Value>(text) {
+                Ok(original) => {
+                    let expected = dependencies_from_json_filtered(original, Some(&keep));
+                    let actual = dependencies_from_json(result.unwrap());
+                    let rows = |deps: Vec<DependencySpec>| {
+                        deps.into_iter()
+                            .map(|dep| (dep.section, dep.name, dep.current_req))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(rows(actual), rows(expected), "{text}");
+                }
+                Err(error) => {
+                    assert_eq!(result.unwrap_err().to_string(), error.to_string(), "{text}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn filtered_names_reuse_the_same_section_order_and_registry_rules() {

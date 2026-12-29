@@ -9,7 +9,7 @@ use dependency_check_updates_core::{DependencySection, PlannedUpdate};
 use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
-use crate::parser::DEPENDENCY_SECTIONS;
+use crate::parser::{DEPENDENCY_SECTIONS, JsonString};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PatchError {
@@ -26,9 +26,6 @@ pub(crate) enum PatchError {
 type Index<'keys, 'de> = HashMap<&'keys str, Option<&'de RawValue>>;
 
 struct Fields<'keys, 'de>(Index<'keys, 'de>);
-
-#[derive(serde::Deserialize)]
-struct JsonString<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
 impl<'keys, 'de> Visitor<'de> for Fields<'keys, 'de> {
     type Value = Index<'keys, 'de>;

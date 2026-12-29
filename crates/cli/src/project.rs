@@ -728,8 +728,13 @@ fn parse_tools(doc: &mut Document, npm_filter: NpmFilter<'_>) -> Result<(), DcuE
     let filename = doc.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     match filename {
         "package.json" => {
-            let mut json: serde_json::Value = serde_json::from_str(&doc.text)
-                .map_err(|e| error("package.json", e.to_string()))?;
+            let mut json: serde_json::Value = match npm_filter {
+                Some(keep) => {
+                    dependency_check_updates_node::parse_filtered_package_json(&doc.text, keep)
+                }
+                None => serde_json::from_str(&doc.text),
+            }
+            .map_err(|e| error("package.json", e.to_string()))?;
             if let Some(manager) = json
                 .get("packageManager")
                 .and_then(serde_json::Value::as_str)
@@ -777,9 +782,8 @@ fn parse_tools(doc: &mut Document, npm_filter: NpmFilter<'_>) -> Result<(), DcuE
             {
                 doc.npm_identity = Some((name, version));
             }
-            doc.npm_dependencies = Some(
-                dependency_check_updates_node::dependencies_from_json_filtered(json, npm_filter),
-            );
+            doc.npm_dependencies =
+                Some(dependency_check_updates_node::dependencies_from_json(json));
         }
         ".nvmrc" | ".node-version" | "rust-toolchain" => {
             let clean = uncomment(&doc.text, false);

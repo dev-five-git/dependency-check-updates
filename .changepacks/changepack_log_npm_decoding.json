@@ -1,0 +1,10 @@
+{
+  "changes": {
+    "crates/node/Cargo.toml": "Patch",
+    "crates/cli/Cargo.toml": "Patch",
+    "bridge/node/package.json": "Patch",
+    "bridge/python/pyproject.toml": "Patch"
+  },
+  "note": "Skip allocating excluded npm dependencies while reading package.json and reuse repeated version ranges when checking local workspace links.",
+  "date": "2026-12-29T09:58:20.000Z"
+}
